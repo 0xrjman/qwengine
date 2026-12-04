@@ -379,22 +379,43 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     tmp_f32.clear();
     tmp_f32.shrink_to_fit();
 
-    // 2. Token embedding in host-mapped pinned memory (zero VRAM).
+    // 2. Token embedding: place in VRAM when >= 4 GiB headroom remains after dense + experts
+    // (eliminates 4x/step PCIe gather latency on 32 GiB GPUs), else host-mapped pinned memory.
     {
         const auto ref = model.at(hfp + "embed_tokens.weight");
         const std::size_t expect_bytes = std::size_t(kVocab) * std::size_t(kHidden) * sizeof(__nv_bfloat16);
         if (ref->dtype != "BF16" || ref->bytes != expect_bytes) {
             throw std::runtime_error("weights: embed_tokens.weight shape/dtype mismatch");
         }
-        w.embed_ = HostRegion(expect_bytes);
-        ref.file->read(*ref.tensor, w.embed_.data());
-        if (!w.embed_.register_with_cuda()) {
-            throw std::runtime_error("failed to register host embedding table with CUDA");
+        std::size_t free_vram = 0, total_vram = 0;
+        const bool can_vram =
+            (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
+            (free_vram >= expect_bytes + (4ull << 30));
+        if (can_vram) {
+            w.embed_dev_ = DeviceBuffer(expect_bytes);
+            auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);
+            const std::size_t chunk_bytes = kStageElems * sizeof(__nv_bfloat16);
+            for (std::size_t off = 0; off < expect_bytes; off += chunk_bytes) {
+                const std::size_t nb = std::min(chunk_bytes, expect_bytes - off);
+                ref.file->read_range(ref->offset + off, nb, h_stage.data());
+                CUDA_CHECK(cudaMemcpyAsync(d_emb + off, h_stage.data(), nb,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                h2d_bytes += nb;
+            }
+            w.embedding_.host   = nullptr;
+            w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_dev_.p);
+        } else {
+            w.embed_ = HostRegion(expect_bytes);
+            ref.file->read(*ref.tensor, w.embed_.data());
+            if (!w.embed_.register_with_cuda()) {
+                throw std::runtime_error("failed to register host embedding table with CUDA");
+            }
+            w.embedding_.host   = reinterpret_cast<const __nv_bfloat16*>(w.embed_.data());
+            w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_.device_ptr());
         }
-        w.embedding_.host   = reinterpret_cast<const __nv_bfloat16*>(w.embed_.data());
-        w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_.device_ptr());
-        w.embedding_.rows   = kVocab;
-        w.embedding_.cols   = kHidden;
+        w.embedding_.rows = kVocab;
+        w.embedding_.cols = kHidden;
         bytes_read += expect_bytes;
     }
 
@@ -557,12 +578,13 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.experts_vram = std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
     w.stats_.mtp_vram     = has_mtp ? ExpertLayerBytes::kTotal : 0;
 
-    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB (host)",
+    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
                  w.stats_.load_seconds,
                  double(w.stats_.dense_vram) / double(1ull << 30),
                  double(w.stats_.experts_vram) / double(1ull << 30),
                  double(w.stats_.mtp_vram) / double(1ull << 30),
-                 double(w.embed_.size()) / double(1ull << 30));
+                 double(w.embed_dev_.bytes ? w.embed_dev_.bytes : w.embed_.size()) / double(1ull << 30),
+                 w.embed_dev_.bytes ? "vram" : "host");
     return w;
 }
 

@@ -160,7 +160,7 @@ public:
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
-        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes;
+        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes;
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
@@ -169,6 +169,7 @@ private:
     DeviceBuffer dense_;
     DeviceBuffer bf16_;
     DeviceBuffer experts_;  // 40 main layers (+ optional MTP layer) NVFP4 experts
+    DeviceBuffer embed_dev_;
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};
     Fp8Weight lm_head_;

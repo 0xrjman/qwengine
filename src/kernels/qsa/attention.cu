@@ -652,6 +652,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     static_assert(kMaxSplits <= 64, "warp 0 reads two split states per lane");
     __shared__ float weight[kMaxSplits];
     __shared__ float row_values[kD];
+    __shared__ float sig_gate[kD];
     __shared__ float inv_total;
     __shared__ int active_end;
     pdl_trigger();
@@ -667,6 +668,11 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     const int row     = head % qsa::kGroup;
     const std::int64_t base = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits;
     const float* src = part_o + (base * qsa::kGroup + row) * kD + thread;
+    // All 256 threads evaluate sigmoid(gate[d]) in parallel while warp 0 reduces part_ml,
+    // replacing 8 serial sigmoids in warp 0 at the end of the kernel (bit-identical).
+    const __nv_bfloat16* gate =
+        qkv + static_cast<std::int64_t>(token) * qsa::kQkvLd + head * 2 * kD + kD;
+    sig_gate[thread] = sigmoid(__bfloat162float(gate[thread]));
     // Read part_ml first so we skip empty splits (avoids loading unwritten/zero part_o tiles).
     if (thread < 32) {
         float2 ml[2];
@@ -726,7 +732,13 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
         float values[8];
 #pragma unroll
         for (int r = 0; r < 8; ++r) values[r] = row_values[lane + 32 * r];
-        store_output_row<Format>(values, token, head, qkv, out, lane);
+        if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
+        __nv_bfloat16* dst = out + static_cast<std::int64_t>(token) * qsa::kOutLd + head * kD;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int d = lane + 32 * r;
+            dst[d]      = __float2bfloat16_rn(values[r] * sig_gate[d]);
+        }
     }
 }
 
