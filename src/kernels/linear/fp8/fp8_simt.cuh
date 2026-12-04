@@ -54,7 +54,7 @@ struct Fp8SimtSharedStorage {
     alignas(16) __nv_bfloat16 activation[kActivationElements];
 };
 
-template <bool PairRows, int Rows, int Tile, class Output, class RowPolicy>
+template <bool PairRows, int Rows, int Tile, int KSplit, class Output, class RowPolicy>
 __device__ __forceinline__ auto simt_lane_preload(const Output& output, const RowPolicy& row_policy,
                                                   int row_begin, int token0, int live_tokens,
                                                   int k_slice, int lane) {
@@ -64,7 +64,16 @@ __device__ __forceinline__ auto simt_lane_preload(const Output& output, const Ro
     if constexpr (!PairRows && requires { typename Output::Preload; } &&
                   kTotalUnits <= kWarpSize) {
         typename Output::Preload value{};
-        if (k_slice == 0 && lane < kTotalUnits) {
+        if constexpr (KSplit == 1 && kGroup == 1 && Rows == 4 && Tile <= 8) {
+            const int local_row   = lane >> 3;
+            const int local_token = lane & 7;
+            if (local_token < Tile) {
+                const int token = token0 + local_token;
+                if (token < live_tokens) {
+                    value = output.preload(row_policy.weight_row(row_begin, local_row), token);
+                }
+            }
+        } else if (k_slice == 0 && lane < kTotalUnits) {
             const int local_token = lane / kUnitsPerToken;
             const int local_unit  = lane - local_token * kUnitsPerToken;
             const int token       = token0 + local_token;
@@ -243,8 +252,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     pdl_wait();
     // Preload epilogue inputs (GrMix Xn, GrWrite X/inj) so DRAM/L2 latency hides behind weight math.
     const auto preloaded =
-        simt_lane_preload<PairRows, kRows, kTile>(output, row_policy, row_begin, token0,
-                                                  live_tokens, k_slice, lane);
+        simt_lane_preload<PairRows, kRows, kTile, Schedule::kKSplit>(
+            output, row_policy, row_begin, token0, live_tokens, k_slice, lane);
 #pragma unroll
     for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
         run_phase(slice_phase, early[slice_phase]);
@@ -394,6 +403,30 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 output.store_group4(group_row, token, values, preloaded);
             } else {
                 output.store_group4(group_row, token, values);
+            }
+        }
+    } else if constexpr (!PairRows && kGroup == 1 && kRows == 4 && kTile <= 8) {
+        // Fast path for KSplit=1 elementwise outputs (OutBf16, OutGrWrite): 6 shuffles per token,
+        // zero extra broadcast shuffles, zero barriers; lane (r * 8 + t) directly owns (row r, token t).
+        float qsum[kTile];
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            qsum[q] = warp_sum4(raw[4 * q], raw[4 * q + 1], raw[4 * q + 2], raw[4 * q + 3], lane);
+        }
+        const int local_row   = lane >> 3;
+        const int local_token = lane & 7;
+        float val             = 0.0F;
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            if (local_token == q) val = qsum[q];
+        }
+        const int token = token0 + local_token;
+        if (local_token < kTile && token < live_tokens) {
+            const int row = row_policy.weight_row(row_begin, local_row);
+            if constexpr (kHasPreload) {
+                output.store(row, token, val * scale(row), preloaded);
+            } else {
+                output.store(row, token, val * scale(row));
             }
         }
     } else {

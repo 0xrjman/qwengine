@@ -94,17 +94,17 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
         }
     } else if constexpr (Values == 4) {
         Fp8CodePack<Values> result;
-        asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
+        asm volatile("ld.global.cg.L2::256B.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
         return result;
     } else if constexpr (Values == 8) {
         Fp8CodePack<Values> result;
-        asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];\n"
+        asm volatile("ld.global.cg.L2::256B.v2.u32 {%0, %1}, [%2];\n"
                      : "=r"(result.words[0]), "=r"(result.words[1])
                      : "l"(pointer));
         return result;
     } else {
         Fp8CodePack<Values> result;
-        asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        asm volatile("ld.global.cg.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                      : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
                        "=r"(result.words[3])
                      : "l"(pointer));
