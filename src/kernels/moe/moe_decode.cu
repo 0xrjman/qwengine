@@ -9,6 +9,7 @@
 #include "core/device.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -26,7 +27,8 @@ constexpr int E = dims::kExperts;           // 256
 constexpr int TOPK = dims::kTopK;           // 8
 constexpr int MAXM = dims::kMaxStepTokens;  // 8
 constexpr int TILE = 16;                    // weight rows per block
-constexpr int UP_WARPS = H / 128;           // 16: one 128-col group of W13 per warp
+constexpr int UP_WARPS = 4;                 // 4 warps x 4 strided pipelined 128-col chunks = H
+constexpr int UP_ITERS = (H / 128) / UP_WARPS;
 constexpr int DOWN_GROUPS = I / 128;        // 4 column groups of W2
 constexpr int DOWN_PAR = 4;                 // 4 experts in flight per round
 constexpr int DOWN_WARPS = DOWN_GROUPS * DOWN_PAR;  // 16 warps (512 threads)
@@ -177,10 +179,7 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
     }
 }
 
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_trigger() {
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-}
+// pdl_wait / pdl_trigger / pdl_coherent / pdl_load_settled come from kernels/common/pdl.cuh.
 
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
     std::uint32_t a[16], b[16];
@@ -209,7 +208,7 @@ __global__ void moe_route_decode_kernel(const float* __restrict__ logits, std::i
     pdl_wait();
     pdl_trigger();
     if (t >= M) return;
-    const float* row = logits + static_cast<std::int64_t>(t) * ld;
+    const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(t) * ld;
 
     float v[8];
     float vmax = -INFINITY;
@@ -280,7 +279,7 @@ __global__ void moe_route_decode_kernel(const float* __restrict__ logits, std::i
 
 // --------------------------------------------------------------------------------------- moe_up
 
-__global__ void __launch_bounds__(UP_WARPS * 32)
+__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 6 : (UP_WARPS == 8 ? 4 : 2))
 moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
@@ -288,7 +287,6 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     constexpr int K = H, R = 2 * I;
     constexpr int CB = K / 2, SB = K / 16;
     __shared__ float red[UP_WARPS][32][4];
-    __shared__ float tile_out[TILE][MAXM + 1];
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -304,41 +302,68 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
 
     const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
-    // Rows (tile*16 + g) and (tile*16 + g + 8) both have parity (g & 1): even = gate, odd = up.
+    const __nv_bfloat16* xrow = on ? x + static_cast<std::size_t>(g) * K : nullptr;
     const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
-    Frag f;
-    load_w<K>(f, w + row * CB, ws + row * SB, 4 * warp + t, factor, l2::policy<WEIGHT_L2>());
-    load_x(f, on ? x + static_cast<std::size_t>(g) * K : nullptr, 4 * warp + t);
+    const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
+    const std::uint8_t* wrow = w + row * CB;
+    const std::uint8_t* wsrow = ws + row * SB;
+
+    Frag nxt;
+    load_w<K>(nxt, wrow, wsrow, 4 * warp + t, factor, wpol);
+    load_x(nxt, xrow, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
-    mma_frag(f, d);
+#pragma unroll
+    for (int it = 0; it < UP_ITERS; ++it) {
+        const Frag cur = nxt;
+        if (it + 1 < UP_ITERS) {
+            const int cn = 4 * (warp + (it + 1) * UP_WARPS) + t;
+            load_w<K>(nxt, wrow, wsrow, cn, factor, wpol);
+            load_x(nxt, xrow, cn);
+        }
+        mma_frag(cur, d);
+    }
 
 #pragma unroll
     for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
     __syncthreads();
-    if (threadIdx.x < 32) {
+    if (warp == 0) {
         float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int ww = 0; ww < UP_WARPS; ++ww)
 #pragma unroll
             for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-        tile_out[g][2 * t] = s[0];
-        tile_out[g][2 * t + 1] = s[1];
-        tile_out[g + 8][2 * t] = s[2];
-        tile_out[g + 8][2 * t + 1] = s[3];
-    }
-    __syncthreads();
-    if (threadIdx.x < (TILE / 2) * MAXM) {
-        const int p = threadIdx.x & 7, n = threadIdx.x >> 3;
-        std::uint32_t kmask = n < M ? std::uint32_t(mask >> (8 * n)) & 0xffu : 0u;
-        if (kmask) {
-            const float gate = tile_out[2 * p][n];
-            const float up = tile_out[2 * p + 1][n];
-            const float a = (gate / (1.f + expf(-gate))) * up;
-            const __nv_bfloat16 ab = __float2bfloat16_rn(a);
-            while (kmask) {
-                const int k = __ffs(kmask) - 1;
-                kmask &= kmask - 1;
-                out[(static_cast<std::size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p] = ab;
+        const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
+        const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
+        const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
+        const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
+        if ((g & 1) == 0) {
+            const int p0 = tile * (TILE / 2) + (g >> 1);
+            const int p1 = p0 + 4;
+            const int n0 = 2 * t;
+            const int n1 = 2 * t + 1;
+            std::uint32_t km0 = n0 < M ? std::uint32_t(mask >> (8 * n0)) & 0xffu : 0u;
+            if (km0) {
+                const __nv_bfloat16 a0 = __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
+                const __nv_bfloat16 a2 = __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
+                while (km0) {
+                    const int k = __ffs(km0) - 1;
+                    km0 &= km0 - 1;
+                    const std::size_t base = (static_cast<std::size_t>(n0) * TOPK + k) * I;
+                    out[base + p0] = a0;
+                    out[base + p1] = a2;
+                }
+            }
+            std::uint32_t km1 = n1 < M ? std::uint32_t(mask >> (8 * n1)) & 0xffu : 0u;
+            if (km1) {
+                const __nv_bfloat16 a1 = __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
+                const __nv_bfloat16 a3 = __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
+                while (km1) {
+                    const int k = __ffs(km1) - 1;
+                    km1 &= km1 - 1;
+                    const std::size_t base = (static_cast<std::size_t>(n1) * TOPK + k) * I;
+                    out[base + p0] = a1;
+                    out[base + p1] = a3;
+                }
             }
         }
     }
@@ -346,6 +371,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
 
 // ------------------------------------------------------------------------------------- moe_down
 
+template <int MaxM>
 __global__ void __launch_bounds__(DOWN_WARPS * 32)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
@@ -356,10 +382,10 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     constexpr int K = I, R = H;
     constexpr int CB = K / 2, SB = K / 16;
     __shared__ float part[DOWN_WARPS][32][4];
-    __shared__ float ybuf[TOPK * MAXM][TILE][MAXM];
-    __shared__ int uexp[TOPK * MAXM];
-    __shared__ unsigned long long umask[TOPK * MAXM];
-    __shared__ std::uint8_t slot_u[TOPK * MAXM];
+    __shared__ float ybuf[TOPK * MaxM][TILE][MaxM];
+    __shared__ int uexp[TOPK * MaxM];
+    __shared__ unsigned long long umask[TOPK * MaxM];
+    __shared__ std::uint8_t slot_u[TOPK * MaxM];
     __shared__ int nuniq;
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -368,8 +394,10 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     const int nslots = M * TOPK;
 
     if (warp == 0) {
-        const int lo = lane < nslots ? ld_dep(idx + lane) : -1;
-        const int hi = lane + 32 < nslots ? ld_dep(idx + lane + 32) : -1;
+        // idx is read ahead of pdl_wait() so W2 weights prefetch over moe_up; gpu-scope loads
+        // bypass stale L1 lines from the previous layer (see pdl.cuh).
+        const int lo = lane < nslots ? pdl_load_settled(idx + lane) : -1;
+        const int hi = (MaxM > 4 && lane + 32 < nslots) ? pdl_load_settled(idx + lane + 32) : -1;
         std::uint64_t remaining = nslots == 64 ? ~0ull : ((1ull << nslots) - 1);
         int u = 0;
         for (; remaining; ++u) {
@@ -379,7 +407,9 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
             remaining &= ~mask;
             if (lane == 0) uexp[u] = e, umask[u] = mask;
             if ((mask >> lane) & 1) slot_u[lane] = std::uint8_t(u);
-            if ((mask >> (lane + 32)) & 1) slot_u[lane + 32] = std::uint8_t(u);
+            if constexpr (MaxM > 4) {
+                if ((mask >> (lane + 32)) & 1) slot_u[lane + 32] = std::uint8_t(u);
+            }
         }
         if (lane == 0) nuniq = u;
     }
@@ -419,11 +449,15 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
             for (int j = 0; j < DOWN_GROUPS; ++j)
 #pragma unroll
                 for (int v = 0; v < 4; ++v) s[v] += part[pp * DOWN_GROUPS + j][lane][v];
-            float(&y)[TILE][MAXM] = ybuf[base + pp];
-            y[g][2 * t] = s[0];
-            y[g][2 * t + 1] = s[1];
-            y[g + 8][2 * t] = s[2];
-            y[g + 8][2 * t + 1] = s[3];
+            float(&y)[TILE][MaxM] = ybuf[base + pp];
+            if (2 * t < MaxM) {
+                y[g][2 * t] = s[0];
+                y[g + 8][2 * t] = s[2];
+            }
+            if (2 * t + 1 < MaxM) {
+                y[g][2 * t + 1] = s[1];
+                y[g + 8][2 * t + 1] = s[3];
+            }
         }
         __syncthreads();
     }
@@ -523,8 +557,15 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
     require(M >= 1 && M <= MAXM, "moe_down_combine_decode: M must be in 1..8");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
             "moe_down_combine_decode: null pointer");
-    launch_pdl(moe_down_combine_decode_kernel, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act,
-               idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X);
+    if (M <= 4) {
+        launch_pdl(moe_down_combine_decode_kernel<4>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
+                   act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M), y_shared,
+                   inj, X);
+    } else {
+        launch_pdl(moe_down_combine_decode_kernel<MAXM>, dim3(H / TILE), DOWN_WARPS * 32, pdl,
+                   stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M),
+                   y_shared, inj, X);
+    }
 }
 
 }  // namespace qwengine::kernels
