@@ -29,13 +29,32 @@ Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `RadixArk/Qwen4-
 - Cold startup time: **~6.0–6.6 s** (from page cache / NVMe)
 - VRAM usage: **20.88–21.35 GiB** at 33K ctx, **22.48 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on)
 
+## Quick Install (RTX 5090, Linux x86_64)
+
+No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `RadixArk/Qwen4-35B-A3B-NVFP4` (`46.9 GB`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
+```
+
+In the menu:
+1. Choose **1** to install software, build `qwengine`, and download the model (set `QWENGINE_MODEL_DIR=/path/to/existing` beforehand to reuse an existing download).
+2. Choose **5** to install the `qwengine` CLI (`~/.local/bin/qwengine`), then manage the server with:
+   ```bash
+   qwengine start    # starts systemd user unit on http://127.0.0.1:8004/v1 (256K ctx)
+   qwengine status   # /health, /v1/models, GPU memory
+   qwengine logs -f  # follow server logs
+   qwengine stop     # stop and release VRAM
+   qwengine update   # pull updates, rebuild, and check model revision
+   ```
+
 ## Requirements
 
-- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 24 GB VRAM)
+- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 32 GB VRAM, driver >= 580)
 - >= 32 GB system RAM (64 GB recommended so the 20.5 GB PLE table stays hot in the Linux page cache)
-- Linux, CMake >= 3.28, Ninja, C++20 compiler (GCC/Clang), CUDA Toolkit >= 12.8 (tested with CUDA 13.4)
+- Linux x86_64, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.4)
 
-## Build
+## Manual Build (Developers)
 
 ```bash
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
