@@ -209,11 +209,16 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     Workspace& ws           = *ctx_.ws;
     const QsaLayerState& st = ctx_.state->qsa(cache);
     const int32_t T         = io.T;
-    const cudaStream_t aux  = fork_aux(io, s);
+    const int32_t max_blocks = io.pass == Pass::Prefill
+                                   ? std::max<int32_t>(1, (io.last_position + 1) / 4)
+                                   : ctx_.state->max_blocks();
+    const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                            st.block_keys, ws.q_idx, aux);
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, aux);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
@@ -224,12 +229,9 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                            st.block_keys, ws.q_idx, s);
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, s);
     }
-    const int32_t max_blocks = io.pass == Pass::Prefill
-                                   ? std::max<int32_t>(1, (io.last_position + 1) / 4)
-                                   : ctx_.state->max_blocks();
-    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                          ws.score_ws_bytes, ws.selected, ws.counts, s);
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s);
     const bool ablate_attn = layer_idx >= 0 && ctx_.ablation && ctx_.ablation->dir_attn &&

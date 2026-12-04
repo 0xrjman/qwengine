@@ -40,9 +40,14 @@ __device__ __forceinline__ std::int64_t conv_history_offset(std::int32_t slot, s
            static_cast<std::int64_t>(gdn_dims::kConvLayerElems);
 }
 
-// T = 1 decode, in place on the selected slot's history. Programmatic dependent (pdl.cuh): only
-// the weights load before pdl_wait(); the slot, the history (a back-to-back launch updates it) and
-// the qkvz column after it.
+__device__ __forceinline__ __nv_bfloat16 ld_bf16_cg(const __nv_bfloat16* p) {
+    unsigned short v;
+    asm volatile("ld.global.cg.u16 %0, [%1];\n" : "=h"(v) : "l"(p));
+    return __ushort_as_bfloat16(v);
+}
+
+// T = 1 decode, in place on the selected slot's history. Programmatic dependent (pdl.cuh): weights
+// and conv history (untouched by gdn.qkvz) load before pdl_wait(); qkvz loads after it.
 __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
@@ -52,11 +57,11 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     if (c >= kConvC) { return; }
     const float4 w          = conv_weight(weight, c);
+    __nv_bfloat16* history  = conv_states + conv_history_offset(pdl_load_settled(&control->source_slot), layer);
+    const __nv_bfloat16 s0  = ld_bf16_cg(history + c);
+    const __nv_bfloat16 s1  = ld_bf16_cg(history + kConvC + c);
+    const __nv_bfloat16 s2  = ld_bf16_cg(history + 2 * kConvC + c);
     pdl_wait();
-    __nv_bfloat16* history  = conv_states + conv_history_offset(pdl_coherent(control)->source_slot, layer);
-    const __nv_bfloat16 s0  = history[c];
-    const __nv_bfloat16 s1  = history[kConvC + c];
-    const __nv_bfloat16 s2  = history[2 * kConvC + c];
     const __nv_bfloat16 x0  = pdl_coherent(x)[c];
     out[c]                  = __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
     history[c]              = s1;
@@ -66,7 +71,7 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
 
 // T <= 16 verify columns from the selected slot's history; no state write. Each CTA owns one
 // 32-channel tile for every column (threadIdx.y = column). Column t's raw input is recorded.
-// Programmatic dependent: only the weights load before pdl_wait().
+// Programmatic dependent: weights and read-only conv history load before pdl_wait().
 __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    const __nv_bfloat16* __restrict__ conv_states,
@@ -80,13 +85,12 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     const std::int32_t t    = static_cast<std::int32_t>(threadIdx.y);
     const std::int64_t c    = static_cast<std::int64_t>(blockIdx.x) * kConvChannelTile + lane;
     const float4 w          = conv_weight(weight, c);
-    pdl_wait();
-
     if (t == 0) {
-        const __nv_bfloat16* init = pdl_coherent(conv_states) +
-                                    conv_history_offset(pdl_coherent(control)->source_slot, layer);
-        for (std::int32_t s = 0; s < 3; ++s) { history[s][lane] = init[s * kConvC + c]; }
+        const __nv_bfloat16* init = conv_states +
+                                    conv_history_offset(pdl_load_settled(&control->source_slot), layer);
+        for (std::int32_t s = 0; s < 3; ++s) { history[s][lane] = ld_bf16_cg(init + s * kConvC + c); }
     }
+    pdl_wait();
     __syncthreads();
     const __nv_bfloat16* xs = pdl_coherent(x);
 
