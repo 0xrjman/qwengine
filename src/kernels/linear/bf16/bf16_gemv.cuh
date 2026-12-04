@@ -37,8 +37,16 @@ struct Bf16UnitScale {
     __device__ __forceinline__ float operator()(int) const { return 1.0F; }
 };
 
-// Programmatic dependent (pdl.cuh): each lane's first weight step loads before pdl_wait(), the
-// activations after it; the accumulation order does not depend on it.
+__device__ __forceinline__ uint4 load_bf16_weight_cg(const __nv_bfloat16* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Programmatic dependent (pdl.cuh): each lane's first weight step loads via ld.global.cg before
+// pdl_wait() (pinned above the wait), the activations after it; accumulation order is unchanged.
 template <int Tokens, int RowsPerWarp, int RowWarps, int KSplit, class Output, class RowPolicy,
           bool PairRows>
 __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
@@ -61,30 +69,34 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     const int k_begin   = k_slice * slice_k;
     const int k_end     = k_begin + slice_k;
 
-    const auto load_weights = [&](int kk, float (&w)[RowsPerWarp][8]) {
+    const auto load_weight_packs = [&](int kk, uint4 (&wp)[RowsPerWarp]) {
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
             const int row = row_policy.weight_row(row_begin, r);
-            uint4 packed  = make_uint4(0, 0, 0, 0);
+            wp[r]         = make_uint4(0, 0, 0, 0);
             if (PairRows || row < n) {
-                packed = load_vec<uint4>(weight + static_cast<std::int64_t>(row) * k + kk);
+                wp[r] = load_bf16_weight_cg(weight + static_cast<std::int64_t>(row) * k + kk);
             }
-            const float2 a = bf16x2_bits_to_float2(packed.x);
-            const float2 b = bf16x2_bits_to_float2(packed.y);
-            const float2 c = bf16x2_bits_to_float2(packed.z);
-            const float2 d = bf16x2_bits_to_float2(packed.w);
-            w[r][0] = a.x, w[r][1] = a.y, w[r][2] = b.x, w[r][3] = b.y;
-            w[r][4] = c.x, w[r][5] = c.y, w[r][6] = d.x, w[r][7] = d.y;
         }
     };
 
     float acc[RowsPerWarp][Tokens] = {};
-    float w[RowsPerWarp][8];
+    uint4 wp[RowsPerWarp];
     int kk = k_begin + lane * 8;
-    if (kk < k_end) load_weights(kk, w);
+    if (kk < k_end) load_weight_packs(kk, wp);
     pdl_wait();
     const __nv_bfloat16* const xs = pdl_coherent(x);
     while (kk < k_end) {
+        float w[RowsPerWarp][8];
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float2 a = bf16x2_bits_to_float2(wp[r].x);
+            const float2 b = bf16x2_bits_to_float2(wp[r].y);
+            const float2 c = bf16x2_bits_to_float2(wp[r].z);
+            const float2 d = bf16x2_bits_to_float2(wp[r].w);
+            w[r][0] = a.x, w[r][1] = a.y, w[r][2] = b.x, w[r][3] = b.y;
+            w[r][4] = c.x, w[r][5] = c.y, w[r][6] = d.x, w[r][7] = d.y;
+        }
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const int source = t < live_tokens ? t : live_tokens - 1;
@@ -102,16 +114,24 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
             }
         }
         kk += 256;
-        if (kk < k_end) load_weights(kk, w);
+        if (kk < k_end) load_weight_packs(kk, wp);
     }
 
     // Butterfly reduction: every lane holds every total; lane t finishes token t.
     static_assert(Tokens <= 32);
     float totals[RowsPerWarp * Tokens];
+    if constexpr (RowsPerWarp == 1 && Tokens == 4) {
+        const float s4 = warp_sum4(acc[0][0], acc[0][1], acc[0][2], acc[0][3], lane);
+        totals[0]      = __shfl_sync(kFullWarpMask, s4, 0);
+        totals[1]      = __shfl_sync(kFullWarpMask, s4, 8);
+        totals[2]      = __shfl_sync(kFullWarpMask, s4, 16);
+        totals[3]      = __shfl_sync(kFullWarpMask, s4, 24);
+    } else {
 #pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
+        for (int t = 0; t < Tokens; ++t) {
 #pragma unroll
-        for (int r = 0; r < RowsPerWarp; ++r) totals[t * RowsPerWarp + r] = warp_sum(acc[r][t]);
+            for (int r = 0; r < RowsPerWarp; ++r) totals[t * RowsPerWarp + r] = warp_sum(acc[r][t]);
+        }
     }
     if (!Reduce::template run<true>(reduce_storage, row_warp, k_slice, lane, totals)) return;
     if (row_begin >= row_limit) return;

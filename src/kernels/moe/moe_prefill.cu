@@ -210,8 +210,17 @@ enum class Mode { Up, Down };
 
 constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
 
-__constant__ float kE2M1[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
-                                -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+__device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_val) {
+    std::uint32_t r;
+    asm("{\n"
+        ".reg .b8 b0;\n"
+        "cvt.u8.u32 b0, %1;\n"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+        "}"
+        : "=r"(r)
+        : "r"(byte_val));
+    return r;
+}
 
 template <int K, int TM>
 struct Cfg {
@@ -229,8 +238,7 @@ struct Cfg {
     static constexpr int SC_BYTES = TN * SCALE_ROW;
     static constexpr int OFF_W = AS * A_BYTES;
     static constexpr int OFF_SC = OFF_W + WS * W_BYTES;
-    static constexpr int OFF_LUT = (OFF_SC + SC_BYTES + 15) / 16 * 16;
-    static constexpr int SMEM = OFF_LUT + 64;
+    static constexpr int SMEM = (OFF_SC + SC_BYTES + 15) / 16 * 16;
     static_assert(K % WK == 0 && SMEM <= 101376);
 };
 
@@ -274,7 +282,6 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     unsigned char* a_smem = smem;
     unsigned char* w_smem = smem + C::OFF_W;
     std::uint8_t* sc_smem = smem + C::OFF_SC;
-    float* lut = reinterpret_cast<float*>(smem + C::OFF_LUT);
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
 
     constexpr int NTILES_N = NE / TN;
@@ -286,7 +293,6 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     const std::uint8_t* code_tile = g.codes + (static_cast<std::int64_t>(e) * NE + n0) * C::CODE_ROW;
     const std::uint8_t* scale_tile =
         g.scales + (static_cast<std::int64_t>(e) * NE + n0) * C::SCALE_ROW;
-    if (tid < 16) lut[tid] = kE2M1[tid];
 
     const std::uint16_t* arow[TM / 32];
 #pragma unroll
@@ -336,8 +342,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     for (int j = 0; j < AS - 1; ++j) issue(j);
 
     const int c = lane & 3;
-    // Row parity of (warp*16 + nt*8 + (lane >> 2)) is (lane >> 2) & 1: even = gate, odd = up.
-    const float factor = ((lane >> 2) & 1) ? __ldg(g.factors1 + e) : __ldg(g.factors0 + e);
+    const float f0 = __ldg(g.factors0 + e);
+    const float f1 = MODE == Mode::Up ? __ldg(g.factors1 + e) : f0;
     const int mact = min((n + 15) / 16, TM / 16);
     float acc[TM / 16][2][4];
 #pragma unroll
@@ -346,7 +352,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         for (int b = 0; b < 2; ++b)
             acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
 
-    auto scales_of = [&](int ks, float (&sc)[2][4]) {
+    auto scales_of = [&](int ks, __nv_bfloat162 (&sc)[2][4]) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -354,21 +360,28 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
                 *reinterpret_cast<const std::uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
             const float2 lo = e4m3x2_to_float2(std::uint16_t(s4 & 0xffff));
             const float2 hi = e4m3x2_to_float2(std::uint16_t(s4 >> 16));
-            sc[nt][0] = lo.x, sc[nt][1] = lo.y, sc[nt][2] = hi.x, sc[nt][3] = hi.y;
+            sc[nt][0] = __float2bfloat162_rn(lo.x);
+            sc[nt][1] = __float2bfloat162_rn(lo.y);
+            sc[nt][2] = __float2bfloat162_rn(hi.x);
+            sc[nt][3] = __float2bfloat162_rn(hi.y);
         }
     };
-    auto decode = [&](int ks, int kk, const float (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
+    // Native Blackwell NVFP4 -> BF16x2 decode without global factor (hoisted to FP32 epilogue):
+    // E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, 100% exact in BF16 (8 sig bits).
+    auto decode = [&](int ks, int kk, const __nv_bfloat162 (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
         const unsigned char* ws = w_smem + ((ks / C::R) % C::WS) * C::W_BYTES;
         const int kc = (ks % C::R) * BK + kk * 16;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
-            const float s = sc[nt][kk];
+            const __nv_bfloat162 s = sc[nt][kk];
             const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
-            const std::uint32_t b0 = (wd.x >> (8 * c)) & 0xffu;
-            const std::uint32_t b1 = (wd.y >> (8 * c)) & 0xffu;
-            b[kk][nt][0] = pack_bf16x2((lut[b0 & 0xf] * s) * factor, (lut[b0 >> 4] * s) * factor);
-            b[kk][nt][1] = pack_bf16x2((lut[b1 & 0xf] * s) * factor, (lut[b1 >> 4] * s) * factor);
+            const std::uint32_t h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
+            const std::uint32_t h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
+            const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
+            const __nv_bfloat162 p1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), s);
+            b[kk][nt][0] = *reinterpret_cast<const unsigned*>(&p0);
+            b[kk][nt][1] = *reinterpret_cast<const unsigned*>(&p1);
             asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
         }
     };
@@ -382,7 +395,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         if (ks % C::R == 0 && chunk + C::WS - 1 < C::KC) load_w(chunk + C::WS - 1);
         issue(ks + AS - 1);
         if (ks == 0) {
-            float sc0[2][4];
+            __nv_bfloat162 sc0[2][4];
             scales_of(0, sc0);
 #pragma unroll
             for (int kk = 0; kk < BK / 16; ++kk) decode(0, kk, sc0, bcur);
@@ -390,7 +403,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const std::uint16_t* A =
             reinterpret_cast<const std::uint16_t*>(a_smem + (ks % AS) * C::A_BYTES);
         const bool more = ks + 1 < KS;
-        float scn[2][4];
+        __nv_bfloat162 scn[2][4];
         if (more) scales_of(ks + 1, scn);
         auto after = [&](int kk) {
             if (more) decode(ks + 1, kk, scn, bnext);
@@ -425,8 +438,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int cl = warp * 16 + nt * 8 + c * 2;
-                const float c0 = acc[mt][nt][2 * half];
-                const float c1 = acc[mt][nt][2 * half + 1];
+                const float c0 = acc[mt][nt][2 * half] * f0;
+                const float c1 = acc[mt][nt][2 * half + 1] * f1;
                 if constexpr (MODE == Mode::Up) {
                     const float v = (c0 / (1.f + expf(-c0))) * c1;
                     g.out[static_cast<std::size_t>(pb + row) * kInter + (n0 + cl) / 2] =
