@@ -181,11 +181,11 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
 
     if (sub >= qsa::kHeads + qsa::kKvHeads) {
         // V head: directly quantize and store V from qkv into cache_v.
-        const int kv_head = sub - (qsa::kHeads + qsa::kKvHeads);
-        pdl_wait();
-        const int position = pdl_coherent(positions)[token];
+        const int kv_head  = sub - (qsa::kHeads + qsa::kKvHeads);
+        const int position = pdl_load_settled(&positions[token]);
         const int page     = paged_kv_physical_page(position);
         const int offset   = position & kPagedKVPageMask;
+        pdl_wait();
         const __nv_bfloat16* v_row = pdl_coherent(qkv) +
                                      static_cast<std::int64_t>(token) * qsa::kQkvLd +
                                      qsa::kValueCol + kv_head * qsa::kHeadDim;
@@ -198,12 +198,12 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     float2 weights[4];
 #pragma unroll
     for (int step = 0; step < 4; ++step) weights[step] = weight[lane + step * kWarpSize];
-    pdl_wait();
-    const std::int32_t position = pdl_coherent(positions)[token];
+    const std::int32_t position = pdl_load_settled(&positions[token]);
     const int frequency = 2 * (lane & (kFusedRotaryPairs - 1));
     float s0, c0, s1, c1;
     qsa_rope_sincos(position, frequency, &s0, &c0);
     qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    pdl_wait();
     const std::int64_t in_offset =
         static_cast<std::int64_t>(token) * qsa::kQkvLd +
         (query ? sub * 2 * qsa::kHeadDim : qsa::kKeyCol + (sub - qsa::kHeads) * qsa::kHeadDim);

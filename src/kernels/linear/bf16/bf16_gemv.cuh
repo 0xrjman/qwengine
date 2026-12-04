@@ -121,12 +121,18 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     // Butterfly reduction: every lane holds every total; lane t finishes token t.
     static_assert(Tokens <= 32);
     float totals[RowsPerWarp * Tokens];
-    if constexpr (RowsPerWarp == 1 && Tokens == 4) {
-        const float s4 = warp_sum4(acc[0][0], acc[0][1], acc[0][2], acc[0][3], lane);
-        totals[0]      = __shfl_sync(kFullWarpMask, s4, 0);
-        totals[1]      = __shfl_sync(kFullWarpMask, s4, 8);
-        totals[2]      = __shfl_sync(kFullWarpMask, s4, 16);
-        totals[3]      = __shfl_sync(kFullWarpMask, s4, 24);
+    if constexpr (Tokens == 3 || Tokens == 4) {
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float s4 =
+                warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens == 4 ? acc[r][3] : 0.f, lane);
+            totals[0 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 0);
+            totals[1 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 8);
+            totals[2 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 16);
+            if constexpr (Tokens == 4) {
+                totals[3 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 24);
+            }
+        }
     } else {
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {

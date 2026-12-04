@@ -91,12 +91,14 @@ void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     }
 }
 
-template <int R, int RW, int KS, LinearEpilogue Kind>
+template <int R, int RW, int KS, LinearEpilogue Kind, int R1 = R>
 void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                  const LinearEpilogueParams& ep, cudaStream_t stream) {
-    if (tokens == 1) return launch_gemv_tokens<1, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 1) return launch_gemv_tokens<1, R1, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens == 2) return launch_gemv_tokens<2, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens <= 4) return launch_gemv_tokens<4, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 3) return launch_gemv_tokens<3, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 4) return launch_gemv_tokens<4, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 5) return launch_gemv_tokens<5, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens <= 8) return launch_gemv_tokens<8, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     return launch_gemv_tokens<16, R, RW, KS, Kind>(x, tokens, w, ep, stream);
 }
@@ -146,9 +148,11 @@ const std::array kEntries{
     Bf16Entry{8192, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{2048, 2048, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{248320, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
-    Bf16Entry{257, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
+    // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
+    // reuse, identical KS=8 FP32 reduction).
+    Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
-    Bf16Entry{640, 2048, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{640, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
 };
 
 const Bf16Entry* find_entry(std::int32_t n, std::int32_t k) {
