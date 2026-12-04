@@ -2,76 +2,48 @@
   "name": "Qwen4-35B-A3B NVFP4 Abliterated - qwengine",
   "model": {
     "repo_id": "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
-    "revision": "705fdb414a57053b37f3e62c7386c9b785e0e4f0",
+    "revision": "2dd42dc94227ae5b34176053e5298d42f1b543dc",
     "directory": "Qwen4-35B-A3B-NVFP4-Abliterated",
     "files": {
       "config.json": {
-        "size": 26083,
-        "sha256": "a8ef46632c62dbc4a69372d806da844df0a7add1da899a8c9d4b973666f684e7"
+        "size": 26326,
+        "sha256": "018d75a4c98b57e2fc37708ee25bb8e813f9ee098374309f46c28116d5d48990"
       },
       "generation_config.json": {
-        "size": 201,
-        "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        "size": 214,
+        "sha256": "41ada76e72a046d97b8fd01dce882fc74e896f47d505de86865208b051c2fa44"
       },
       "model.safetensors.index.json": {
-        "size": 13708825,
-        "sha256": "d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c"
+        "size": 13846407,
+        "sha256": "8e6a4071a3b4d5ca42c374b9a74f71c6b7d0ba35cff66a136e3f69905f9b8c85"
       },
-      "model-00001-of-00011.safetensors": {
-        "size": 4320101152,
-        "sha256": "566336d97ebfd9aeb83093cf024d40a73240790201dc6c4010e3aa442f189f63"
+      "model-00001-of-00003.safetensors": {
+        "size": 10006116632,
+        "sha256": "9727285d0f6978aef4890525ae8f7a2f3f49bee26c9eef3889ceb25ee980602a"
       },
-      "model-00002-of-00011.safetensors": {
-        "size": 4320101160,
-        "sha256": "8cb0444328c504137fca8ade50c3b4a9f6220cdd94c4a41e25a0bd77d30d5ab5"
+      "model-00002-of-00003.safetensors": {
+        "size": 10007327728,
+        "sha256": "aa569a02dfca02cfa3f52830d088ed5b050cb7fb24eb37c92aaa9e59bad100f9"
       },
-      "model-00003-of-00011.safetensors": {
-        "size": 4320101160,
-        "sha256": "af172e98b6e71431dcaf0ce3c54c418af3b5771703d15d6bb11c19e52de9d35a"
+      "model-00003-of-00003.safetensors": {
+        "size": 4773412320,
+        "sha256": "2a1af0547d12c147719f6c7f3d2751a741731e80f019a009f4f9ff98731dc44a"
       },
-      "model-00004-of-00011.safetensors": {
-        "size": 4320101168,
-        "sha256": "082608a9178ef1ef898637e4efcdf538db94a22257f704cc9d359254e13950f3"
-      },
-      "model-00005-of-00011.safetensors": {
-        "size": 3200074952,
-        "sha256": "8fbb9547980711d6650a4711561d72df9495c657912726d5c567cf24070a970b"
-      },
-      "model-00006-of-00011.safetensors": {
-        "size": 5001858732,
-        "sha256": "ffb28872f4e6b7ded5d607543b3efe7a2e4227997cd6688b8d3a22da18c4899f"
-      },
-      "model-00007-of-00011.safetensors": {
-        "size": 5003655704,
-        "sha256": "a9c6ee89bdf9226257a667c6dde66d8a9ae981f1ae8282a8c8937439642b5bd3"
-      },
-      "model-00008-of-00011.safetensors": {
-        "size": 4985053736,
-        "sha256": "ebaaa33d64ee2b667a8c5fb61a4edfe49386bf1589b5b6bf55480515ceb403ee"
-      },
-      "model-00009-of-00011.safetensors": {
-        "size": 5003360472,
-        "sha256": "06c06ff7eb4628731f17d0f4a775b2c0585dc71edc4f3626e2dd1bbcf18feabf"
-      },
-      "model-00010-of-00011.safetensors": {
-        "size": 4783456968,
-        "sha256": "725574df1f87ff2b4eafb240a5788b3fe836dc2c9d454b5b37616ad58cff9cda"
-      },
-      "model-00011-of-00011.safetensors": {
-        "size": 1620050576,
-        "sha256": "7b9c7021126ca84d276d0be9e93030d1b747985c794ed360cd7630d307172623"
+      "model-fp8-mtp-ple.safetensors": {
+        "size": 21286170818,
+        "sha256": "49f3224ba6425c8d820adfa73ff97c0236bf3e461acf8ceb2a55d33bcaa05f30"
       },
       "tokenizer-compat/chat_template.jinja": {
-        "size": 11373,
-        "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+        "size": 11897,
+        "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
       },
       "tokenizer-compat/tokenizer.json": {
         "size": 13305274,
         "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
       },
       "tokenizer-compat/tokenizer_config.json": {
-        "size": 8313,
-        "sha256": "370f3e904d062c22c95d05e4e0d1249f5e7c7b7143efef594395d7166b4dc3f0"
+        "size": 8645,
+        "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
       }
     }
   },

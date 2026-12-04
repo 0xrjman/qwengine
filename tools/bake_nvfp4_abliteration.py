@@ -67,7 +67,7 @@ def quant_nvfp4_proj_preserve(
     By Lagrangian duality, for per-column multiplier lam[K], the exact minimizer is
     nearest-neighbor rounding of (W_target - r[:, None] * lam[None, :]). Because r^T Q(.) is
     monotone non-increasing in lam_j, vectorized bisection converges to <0.5% projection error
-    in 18 steps while keeping RadixArk's calibrated block scales intact.
+    in 18 steps while keeping the base checkpoint's calibrated block scales intact.
     """
     N, K = W_target.shape
     amax = W_target.abs().amax()

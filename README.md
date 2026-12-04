@@ -1,6 +1,6 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), based on `RadixArk/Qwen4-35B-A3B-NVFP4`; companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
 
 Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + MTP draft layer in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
@@ -18,22 +18,22 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 
 Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
 
-| Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` Prefill | `--spec auto` Decode | Spec Acceptance |
+| Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` / `mtp` Prefill | `--spec auto` / `mtp` Decode | Spec Acceptance |
 |---|---:|---:|---:|---:|---|
-| `coding-turn1` (512 tok) | 1,684 tok/s | **395.8 tok/s** | 1,631 tok/s | **670.6 tok/s** | 1.37 MTP a/r |
-| `coding-turn2` (512 tok) | 6,719 tok/s | **402.4 tok/s** | 6,488 tok/s | **626.9 tok/s** | 1.21 MTP / 1.67 lkp |
-| `pp1024+tg256` | 11,957 tok/s | **391.5 tok/s** | 11,799 tok/s | **602.1 tok/s** (`--spec mtp`: **620.1**) | 1.12 MTP / 0.25 lkp |
-| `pp4096+tg256` | 13,803 tok/s | **368.1 tok/s** | 13,597 tok/s | **1,261.2 tok/s** (`--spec mtp`: **575.4**) | 6.31 lkp (`mtp`: 1.25) |
-| `pp16384+tg256` | — | — | 13,210 tok/s | **1,403.6 tok/s** | 6.97 lkp a/r |
-| `pp32768+tg256` | 13,264 tok/s | **364.6 tok/s** | 13,126 tok/s | **1,346.0 tok/s** | 6.53 lkp a/r |
+| `coding-turn1` (512 tok) | 1,684–1,696 tok/s | **395.8 tok/s** | 1,696 tok/s | **765.8 tok/s** (`auto`) | 1.52 MTP a/r |
+| `coding-turn2` (512 tok) | 6,719–6,864 tok/s | **402.4 tok/s** | 6,864 tok/s | **624.8 tok/s** (`auto`) | 1.00 MTP / 0.50 lkp |
+| `pp1024+tg256` | 12,392 tok/s | **402.4 tok/s** | 11,966 tok/s | **661.3 tok/s** (`mtp`) | 1.55 MTP a/r |
+| `pp4096+tg256` | 14,189 tok/s | **381.3 tok/s** | 13,456 tok/s | **655.5 tok/s** (`mtp`) | 1.47 MTP a/r |
+| `pp16384+tg256` | — | — | 14,085 tok/s | **1,453.0 tok/s** (`auto`) | 6.53 lkp a/r |
+| `pp32768+tg256` | 13,264 tok/s | **364.6 tok/s** | 13,126 tok/s | **1,346.0 tok/s** (`auto`) | 6.53 lkp a/r |
 
-- CUDA-graph step latency (`qwengine-profile`): **2,933 us** (`T=1`, `340.9 tok/s`), **3,476 us** (`T=4 verify+MTP`, `287.7 steps/s` — down from `5,231 us` baseline, **-33.5%**), **3,795 us** (`T=5 verify+MTP`).
-- Cold startup time: **3.9–4.2 s** (from page cache / NVMe)
-- VRAM usage: **20.51–21.41 GiB** at 1K–33K ctx, **~23.4 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on, VRAM-resident `embed_tokens`)
+- CUDA-graph step latency (`qwengine-profile`): **2,795–2,933 us** (`T=1`), **3,372–3,476 us** (`T=4 verify+MTP`, down from `5,231 us` baseline), **3,795–3,822 us** (`T=5 verify+MTP`).
+- Cold startup time: **4.1–5.1 s** (from page cache / NVMe; supports both fused BF16 and per-expert FP8 block-128 MTP experts)
+- VRAM usage: **20.55–21.41 GiB** at 4K–33K ctx, **~23.4 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on, VRAM-resident `embed_tokens`)
 
 ## Quick Install (RTX 5090, Linux x86_64)
 
-No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.9 GB`):
+No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
