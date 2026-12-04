@@ -1,33 +1,35 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), based on `RadixArk/Qwen4-35B-A3B-NVFP4`) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), based on `RadixArk/Qwen4-35B-A3B-NVFP4`; companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
 
 Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + MTP draft layer in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
 ## Highlights
 
-- **Direct Hugging Face safetensors loading**: ~5 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step).
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`, plus `0.42 GiB` for on-GPU-quantized MTP experts).
-- **FP8-row dense weights**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.26 GiB` VRAM; `--dense bf16` validation mode available).
+- **Direct Hugging Face safetensors loading**: ~4.0 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step), keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
+- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`, plus `0.42 GiB` for on-GPU-quantized MTP experts), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16`.
+- **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.26 GiB` VRAM; `--dense bf16` validation mode available), plus an auto-built 32,768-row (64 MiB) L2-resident MTP draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
 - **Full 128K context in 32 GB VRAM**: `22.48 GiB` total VRAM at `--ctx 131072 --prefill-chunk 4096 --kv k8v8 --spec auto`.
 - **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with exact speculative acceptance.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
-## Measured Performance (RTX 5090, v0 baseline)
+## Measured Performance (RTX 5090)
 
 Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
 
 | Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` Prefill | `--spec auto` Decode | Spec Acceptance |
 |---|---:|---:|---:|---:|---|
-| `coding-turn1` (512 tok) | 1,569 tok/s | 331.9 tok/s | 1,364 tok/s | **433.6 tok/s** | 1.48 MTP a/r |
-| `coding-turn2` (512 tok) | 9,028 tok/s | 330.1 tok/s | 7,826 tok/s | **407.0 tok/s** | 1.32 MTP a/r |
-| `pp1024+tg256` | 11,445 tok/s | 316.6 tok/s | 10,006 tok/s | **375.5 tok/s** | 1.21 MTP a/r |
-| `pp4096+tg256` | 12,950 tok/s | 305.9 tok/s | **13,127 tok/s** | **404.9 tok/s** | 1.30 MTP / 2.87 lkp |
-| `pp32768+tg256` | 12,048 tok/s | 283.4 tok/s | 11,832 tok/s | **1,019.5 tok/s** | 6.97 lkp a/r |
+| `coding-turn1` (512 tok) | 1,684 tok/s | **395.8 tok/s** | 1,631 tok/s | **670.6 tok/s** | 1.37 MTP a/r |
+| `coding-turn2` (512 tok) | 6,719 tok/s | **402.4 tok/s** | 6,488 tok/s | **626.9 tok/s** | 1.21 MTP / 1.67 lkp |
+| `pp1024+tg256` | 11,957 tok/s | **391.5 tok/s** | 11,799 tok/s | **602.1 tok/s** (`--spec mtp`: **620.1**) | 1.12 MTP / 0.25 lkp |
+| `pp4096+tg256` | 13,803 tok/s | **368.1 tok/s** | 13,597 tok/s | **1,261.2 tok/s** (`--spec mtp`: **575.4**) | 6.31 lkp (`mtp`: 1.25) |
+| `pp16384+tg256` | — | — | 13,210 tok/s | **1,403.6 tok/s** | 6.97 lkp a/r |
+| `pp32768+tg256` | 13,264 tok/s | **364.6 tok/s** | 13,126 tok/s | **1,346.0 tok/s** | 6.53 lkp a/r |
 
-- Cold startup time: **~6.0–6.6 s** (from page cache / NVMe)
-- VRAM usage: **20.88–21.35 GiB** at 33K ctx, **22.48 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on)
+- CUDA-graph step latency (`qwengine-profile`): **2,933 us** (`T=1`, `340.9 tok/s`), **3,476 us** (`T=4 verify+MTP`, `287.7 steps/s` — down from `5,231 us` baseline, **-33.5%**), **3,795 us** (`T=5 verify+MTP`).
+- Cold startup time: **3.9–4.2 s** (from page cache / NVMe)
+- VRAM usage: **20.51–21.41 GiB** at 1K–33K ctx, **~23.4 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on, VRAM-resident `embed_tokens`)
 
 ## Quick Install (RTX 5090, Linux x86_64)
 
@@ -72,8 +74,11 @@ ctest --preset dev --output-on-failure
 ## Download Checkpoint
 
 ```bash
+# NVFP4 checkpoint used by qwengine (KL divergence < 0.03 vs base)
 hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
 ```
+
+Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
 ## Usage
 
