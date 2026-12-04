@@ -209,7 +209,9 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
                                   dists_->next, &in_dev_->draft_kind);
             step_set_gdn_commit(out_dev_, st.gdn_control(), s);
         }
-        constexpr int32_t kBackgroundFoldCtas = 64;
+        // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
+        // MTP draft pass while leaving 42 SMs immediately available on RTX 5090.
+        constexpr int32_t kBackgroundFoldCtas = 128;
         const cudaStream_t bg                 = draft ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
                     bg ? kBackgroundFoldCtas : 0);
