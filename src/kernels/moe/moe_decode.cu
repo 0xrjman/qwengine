@@ -102,39 +102,37 @@ __device__ __forceinline__ std::uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
     return r;
 }
 
-__device__ __forceinline__ void f16x2_from_e2m1x4(std::uint32_t w, std::uint32_t (&h)[4]) {
+__device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_t (&b)[4]) {
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
         "}"
-        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
         : "r"(w));
 }
 
-__device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
-    __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<std::uint32_t*>(&v);
-}
-
-__device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, float factor,
-                                             std::uint32_t (&o)[16]) {
+// Native Blackwell NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
+// E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, which is 100% exact in BF16 (8 sig bits).
+// Compiles to 1x F2FP.BF16.E2M1.UNPACK_B + 1x HMUL2.BF16 per pair (2 insts vs 7 insts).
+__device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t (&o)[16]) {
     const std::uint32_t s2 = f16x2_from_e4m3x2(ch.s);
-    const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
-    const __half2 slo = __low2half2(sc), shi = __high2half2(sc);
+    const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
+    const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
     const std::uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         std::uint32_t h[4];
-        f16x2_from_e2m1x4(words[w], h);
+        bf16x2_from_e2m1x4(words[w], h);
+        const __nv_bfloat162 sc = w < 2 ? slo : shi;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const __half2 cs = __hmul2(*reinterpret_cast<const __half2*>(&h[b]), w < 2 ? slo : shi);
-            const float2 v = __half22float2(cs);
-            o[4 * w + b] = pack_bf16(v.x * factor, v.y * factor);
+            const __nv_bfloat162 cs = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h[b]), sc);
+            o[4 * w + b] = *reinterpret_cast<const std::uint32_t*>(&cs);
         }
     }
 }
@@ -152,17 +150,14 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::u
 struct Frag {
     ChunkNvfp4 r0, r1;
     std::uint32_t x[16];
-    float factor;
 };
 
 template <int K>
 __device__ __forceinline__ void load_w(Frag& f, const std::uint8_t* codes,
-                                       const std::uint8_t* scales, int c, float factor,
-                                       std::uint64_t pol) {
+                                       const std::uint8_t* scales, int c, std::uint64_t pol) {
     constexpr int CB = K / 2, SB = K / 16;
     f.r0 = load_chunk(codes, scales, c, pol);
     f.r1 = load_chunk(codes + 8 * CB, scales + 8 * SB, c, pol);
-    f.factor = factor;
 }
 
 __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c) {
@@ -183,8 +178,8 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
     std::uint32_t a[16], b[16];
-    decode_nvfp4(f.r0, f.factor, a);
-    decode_nvfp4(f.r1, f.factor, b);
+    decode_nvfp4(f.r0, a);
+    decode_nvfp4(f.r1, b);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
@@ -309,7 +304,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     const std::uint8_t* wsrow = ws + row * SB;
 
     Frag nxt;
-    load_w<K>(nxt, wrow, wsrow, 4 * warp + t, factor, wpol);
+    load_w<K>(nxt, wrow, wsrow, 4 * warp + t, wpol);
     load_x(nxt, xrow, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -317,7 +312,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
         const Frag cur = nxt;
         if (it + 1 < UP_ITERS) {
             const int cn = 4 * (warp + (it + 1) * UP_WARPS) + t;
-            load_w<K>(nxt, wrow, wsrow, cn, factor, wpol);
+            load_w<K>(nxt, wrow, wsrow, cn, wpol);
             load_x(nxt, xrow, cn);
         }
         mma_frag(cur, d);
@@ -332,6 +327,8 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
         for (int ww = 0; ww < UP_WARPS; ++ww)
 #pragma unroll
             for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+#pragma unroll
+        for (int v = 0; v < 4; ++v) s[v] *= factor;
         const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
         const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
         const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
@@ -381,7 +378,8 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                                float* __restrict__ X) {
     constexpr int K = I, R = H;
     constexpr int CB = K / 2, SB = K / 16;
-    __shared__ float part[DOWN_WARPS][32][4];
+    constexpr int kPartStages = MaxM <= 4 ? 2 : 1;
+    __shared__ float part[kPartStages][DOWN_WARPS][32][4];
     __shared__ float ybuf[TOPK * MaxM][TILE][MaxM];
     __shared__ int uexp[TOPK * MaxM];
     __shared__ unsigned long long umask[TOPK * MaxM];
@@ -425,30 +423,61 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     auto load = [&](int u, Frag& f) {
         const int e = uexp[u];
         const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
-        load_w<K>(f, w + row * CB, ws + row * SB, c, wfactor[e], wpol);
+        load_w<K>(f, w + row * CB, ws + row * SB, c, wpol);
     };
 
     Frag nxt;
     if (p < U) load(p, nxt);
     pdl_wait();
+    // Next layer's gr_norm_down only reads immutable weights before its own pdl_wait(); triggering
+    // here overlaps its 2.5 MB weight prefetch with our entire W2 reduction loop.
+    pdl_trigger();
     if (p < U) load_x(nxt, xrow(p), c);
+
+    // Preload epilogue inputs (y_shared, inj, X[0..3]) so DRAM/L2 latency hides behind the W2 loop.
+    float pre_ys = 0.f, pre_i0 = 0.f, pre_i1 = 0.f, pre_i2 = 0.f, pre_i3 = 0.f;
+    float pre_x0 = 0.f, pre_x1 = 0.f, pre_x2 = 0.f, pre_x3 = 0.f;
+    if (threadIdx.x < TILE * M) {
+        const int r = threadIdx.x & (TILE - 1);
+        const int n = threadIdx.x / TILE;
+        const int ch = tile * TILE + r;
+        if (y_shared != nullptr) {
+            pre_ys = ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
+        }
+        const float* injp = inj + static_cast<std::size_t>(n) * 4;
+        pre_i0 = ld_dep(injp + 0);
+        pre_i1 = ld_dep(injp + 1);
+        pre_i2 = ld_dep(injp + 2);
+        pre_i3 = ld_dep(injp + 3);
+        const float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+        pre_x0 = xbase[0 * H];
+        pre_x1 = xbase[1 * H];
+        pre_x2 = xbase[2 * H];
+        pre_x3 = xbase[3 * H];
+    }
+
+    int stage = 0;
 #pragma unroll 1
     for (int base = 0; base < U; base += DOWN_PAR) {
+        const int st = kPartStages > 1 ? stage : 0;
         const Frag cur = nxt;
         const int u = base + p;
         if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, xrow(u + DOWN_PAR), c);
         float d[4] = {0.f, 0.f, 0.f, 0.f};
         if (u < U) mma_frag(cur, d);
 #pragma unroll
-        for (int v = 0; v < 4; ++v) part[warp][lane][v] = d[v];
+        for (int v = 0; v < 4; ++v) part[st][warp][lane][v] = d[v];
         __syncthreads();
         if (threadIdx.x < DOWN_PAR * 32 && base + (threadIdx.x >> 5) < U) {
             const int pp = threadIdx.x >> 5;
+            const float wf = wfactor[uexp[base + pp]];
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int j = 0; j < DOWN_GROUPS; ++j)
 #pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += part[pp * DOWN_GROUPS + j][lane][v];
+                for (int v = 0; v < 4; ++v) s[v] += part[st][pp * DOWN_GROUPS + j][lane][v];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) s[v] *= wf;
             float(&y)[TILE][MaxM] = ybuf[base + pp];
             if (2 * t < MaxM) {
                 y[g][2 * t] = s[0];
@@ -459,9 +488,13 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                 y[g + 8][2 * t + 1] = s[3];
             }
         }
-        __syncthreads();
+        if constexpr (kPartStages == 1) {
+            __syncthreads();
+        } else {
+            stage ^= 1;
+        }
     }
-    pdl_trigger();
+    if constexpr (kPartStages > 1) __syncthreads();
 
     if (threadIdx.x < TILE * M) {
         const int r = threadIdx.x & (TILE - 1);
@@ -473,19 +506,12 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
             const int sl = n * TOPK + k;
             acc = fmaf(ld_dep(wts + sl), ybuf[slot_u[sl]][r][n], acc);
         }
-        if (y_shared != nullptr) {
-            acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
-        }
-        const float* injp = inj + static_cast<std::size_t>(n) * 4;
-        const float i0 = ld_dep(injp + 0);
-        const float i1 = ld_dep(injp + 1);
-        const float i2 = ld_dep(injp + 2);
-        const float i3 = ld_dep(injp + 3);
+        if (y_shared != nullptr) acc += pre_ys;
         float* xbase = X + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
-        xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
-        xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
-        xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
-        xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+        xbase[0 * H] = fmaf(pre_i0, acc, pre_x0);
+        xbase[1 * H] = fmaf(pre_i1, acc, pre_x1);
+        xbase[2 * H] = fmaf(pre_i2, acc, pre_x2);
+        xbase[3 * H] = fmaf(pre_i3, acc, pre_x3);
     }
 }
 
