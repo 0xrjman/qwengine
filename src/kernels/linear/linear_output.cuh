@@ -18,6 +18,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/linear/linear.h"
 
@@ -87,8 +88,8 @@ struct OutGrWrite {
     std::int32_t rows;
 
     __device__ __forceinline__ Preload preload(std::int32_t row, std::int32_t token) const {
-        const float* base = x + static_cast<std::int64_t>(token) * 4 * rows + row;
-        return {load_vec<float4>(inj + static_cast<std::int64_t>(token) * 4),
+        const float* base = pdl_coherent(x) + static_cast<std::int64_t>(token) * 4 * rows + row;
+        return {load_vec<float4>(pdl_coherent(inj) + static_cast<std::int64_t>(token) * 4),
                 make_float4(base[0], base[rows], base[2 * rows], base[3 * rows])};
     }
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v,
@@ -188,7 +189,8 @@ struct OutGrMix {
     std::int32_t dims;
 
     __device__ __forceinline__ float4 preload(std::int32_t row, std::int32_t token) const {
-        const __nv_bfloat16* xt = xn + static_cast<std::int64_t>(token) * 4 * dims + (row >> 2);
+        const __nv_bfloat16* xt =
+            pdl_coherent(xn) + static_cast<std::int64_t>(token) * 4 * dims + (row >> 2);
         return make_float4(__bfloat162float(xt[0]), __bfloat162float(xt[dims]),
                            __bfloat162float(xt[2 * dims]), __bfloat162float(xt[3 * dims]));
     }

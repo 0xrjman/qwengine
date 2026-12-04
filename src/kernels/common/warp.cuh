@@ -18,6 +18,21 @@ __device__ __forceinline__ T warp_sum(T x, unsigned mask = kFullWarpMask) {
     return x;
 }
 
+// Bit-exact 4-way warp butterfly sum: identical IEEE-754 pairwise tree to four warp_sum() calls
+// (offsets 16, 8, 4, 2, 1) using 6 shuffles instead of 20. Lanes 8*r..8*r+7 receive warp_sum(v_r).
+__device__ __forceinline__ float warp_sum4(float v0, float v1, float v2, float v3, int lane,
+                                           unsigned mask = kFullWarpMask) {
+    const bool upper16 = (lane & 16) != 0;
+    const float pair0  = (upper16 ? v2 : v0) + __shfl_xor_sync(mask, upper16 ? v0 : v2, 16);
+    const float pair1  = (upper16 ? v3 : v1) + __shfl_xor_sync(mask, upper16 ? v1 : v3, 16);
+    const bool upper8  = (lane & 8) != 0;
+    float sum          = (upper8 ? pair1 : pair0) + __shfl_xor_sync(mask, upper8 ? pair0 : pair1, 8);
+    sum += __shfl_xor_sync(mask, sum, 4);
+    sum += __shfl_xor_sync(mask, sum, 2);
+    sum += __shfl_xor_sync(mask, sum, 1);
+    return sum;
+}
+
 template <int Width = kWarpSize, class T>
 __device__ __forceinline__ T warp_reduce_sum(T x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);

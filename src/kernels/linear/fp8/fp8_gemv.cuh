@@ -56,11 +56,12 @@ static_assert(sizeof(Fp8CodePack<16>) == 16);
 static_assert(sizeof(Fp8CodePack<32>) == 32);
 
 template <Fp8CodeCache Cache, int Values>
-__device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t* pointer) {
+__device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t* pointer,
+                                                              std::uint64_t evict_pol = 0) {
     if constexpr (Values == 32) {
         Fp8CodePack<Values> result;
-        const Fp8CodePack<16> low  = load_fp8_codes<Cache, 16>(pointer);
-        const Fp8CodePack<16> high = load_fp8_codes<Cache, 16>(pointer + 16);
+        const Fp8CodePack<16> low  = load_fp8_codes<Cache, 16>(pointer, evict_pol);
+        const Fp8CodePack<16> high = load_fp8_codes<Cache, 16>(pointer + 16, evict_pol);
 #pragma unroll
         for (int word = 0; word < 4; ++word) {
             result.words[word]     = low.words[word];
@@ -70,18 +71,17 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
     } else if constexpr (Cache == Fp8CodeCache::Default) {
         return load_vec<Fp8CodePack<Values>>(pointer);
     } else if constexpr (Cache == Fp8CodeCache::EvictFirst && l2::hinted<l2::Evict::first>) {
-        const std::uint64_t pol = l2::policy<l2::Evict::first>();
         if constexpr (Values == 4) {
             Fp8CodePack<Values> result;
             asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n"
                          : "=r"(result.words[0])
-                         : "l"(pointer), "l"(pol));
+                         : "l"(pointer), "l"(evict_pol));
             return result;
         } else if constexpr (Values == 8) {
             Fp8CodePack<Values> result;
             asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
                          : "=r"(result.words[0]), "=r"(result.words[1])
-                         : "l"(pointer), "l"(pol));
+                         : "l"(pointer), "l"(evict_pol));
             return result;
         } else {
             Fp8CodePack<Values> result;
@@ -89,7 +89,7 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
                 "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
                 : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
                   "=r"(result.words[3])
-                : "l"(pointer), "l"(pol));
+                : "l"(pointer), "l"(evict_pol));
             return result;
         }
     } else if constexpr (Values == 4) {
@@ -173,6 +173,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int row_begin =
         static_cast<int>(blockIdx.x) * kStoredRowsPerCta + row_warp * kStoredRowsPerWarp;
     const auto* activation_pairs = reinterpret_cast<const std::uint32_t*>(pdl_coherent(x));
+    const std::uint64_t evict_pol =
+        Schedule::kCodeCache == Fp8CodeCache::EvictFirst ? l2::policy<l2::Evict::first>() : 0ull;
     float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
     using Pack = Fp8CodePack<Schedule::kValuesPerLane>;
     // `pinned` (pre-wait) loads use ld.global.cg, which ptxas keeps above the wait (pdl.cuh).
@@ -190,8 +192,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                                               ? Fp8CodeCache::EvictFirst
                                               : Fp8CodeCache::Streaming;
             codes[local_row] =
-                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row)
-                       : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row);
+                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row, evict_pol)
+                       : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row, evict_pol);
         }
     };
     // PDL (pdl.cuh): the codes of the first phases (up to 16 words per lane) are requested before
@@ -226,14 +228,32 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
     // Butterfly reduction: every lane holds every row total; lane u finishes stored unit u.
     float totals[Schedule::kRowsPerWarp];
+    if constexpr (Schedule::kRowsPerWarp == 4) {
+        float raw[4];
 #pragma unroll
-    for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
-        float total = 0.0F;
+        for (int local_row = 0; local_row < 4; ++local_row) {
+            float total = 0.0F;
 #pragma unroll
-        for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
-            total += accumulators[local_row][chain];
+            for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                total += accumulators[local_row][chain];
+            }
+            raw[local_row] = total;
         }
-        totals[local_row] = warp_sum(total);
+        const float sum4 = warp_sum4(raw[0], raw[1], raw[2], raw[3], lane);
+        totals[0]        = __shfl_sync(kFullWarpMask, sum4, 0);
+        totals[1]        = __shfl_sync(kFullWarpMask, sum4, 8);
+        totals[2]        = __shfl_sync(kFullWarpMask, sum4, 16);
+        totals[3]        = __shfl_sync(kFullWarpMask, sum4, 24);
+    } else {
+#pragma unroll
+        for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+            float total = 0.0F;
+#pragma unroll
+            for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                total += accumulators[local_row][chain];
+            }
+            totals[local_row] = warp_sum(total);
+        }
     }
     if (Reduce::template run<true>(reduce_storage, row_warp, k_slice, lane, totals)) {
         finish_token_lanes<PairRows>(output, row_policy, Fp8RowScale{row_scales}, row_begin, 0,

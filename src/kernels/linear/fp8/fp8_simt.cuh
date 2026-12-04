@@ -54,6 +54,30 @@ struct Fp8SimtSharedStorage {
     alignas(16) __nv_bfloat16 activation[kActivationElements];
 };
 
+template <bool PairRows, int Rows, int Tile, class Output, class RowPolicy>
+__device__ __forceinline__ auto simt_lane_preload(const Output& output, const RowPolicy& row_policy,
+                                                  int row_begin, int token0, int live_tokens,
+                                                  int k_slice, int lane) {
+    constexpr int kGroup         = output_row_group<Output>();
+    constexpr int kUnitsPerToken = Rows / kGroup;
+    constexpr int kTotalUnits    = Tile * kUnitsPerToken;
+    if constexpr (!PairRows && requires { typename Output::Preload; } &&
+                  kTotalUnits <= kWarpSize) {
+        typename Output::Preload value{};
+        if (k_slice == 0 && lane < kTotalUnits) {
+            const int local_token = lane / kUnitsPerToken;
+            const int local_unit  = lane - local_token * kUnitsPerToken;
+            const int token       = token0 + local_token;
+            if (token < live_tokens) {
+                value = output.preload(row_policy.weight_row(row_begin, local_unit * kGroup), token);
+            }
+        }
+        return value;
+    } else {
+        return nullptr;
+    }
+}
+
 // ActiveTokens is the compile-time column capacity; with RuntimeColumns the live column count is
 // `columns` (<= ActiveTokens) and padded columns re-read the last live column without storing.
 template <class Geometry, int ActiveTokens, class Schedule, class Output,
@@ -93,14 +117,20 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     }
     const int token0 = kTokenTiles == 1 ? 0 : token_tile * kTile;
 
-    using Reduce = WarpKSplitReduce<Schedule::kKSplit, Schedule::kRowWarps, kRows * kTile>;
+    constexpr int kCount = kRows * kTile;
+    constexpr bool kUseSum4 = (kCount % 4) == 0;
+    using Reduce = WarpKSplitReduce<Schedule::kKSplit, Schedule::kRowWarps, kCount>;
     __shared__ Fp8SimtSharedStorage<Schedule> shared;
-    __shared__ typename Reduce::Storage reduce_storage;
+    __shared__ float ksplit_buf[Schedule::kKSplit > 1 ? Schedule::kKSplit : 1]
+                               [Schedule::kKSplit > 1 ? Schedule::kRowWarps : 1]
+                               [Schedule::kKSplit > 1 ? kCount : 1];
     const int lane      = static_cast<int>(threadIdx.x) & 31;
     const int warp      = static_cast<int>(threadIdx.x) >> 5;
     const int row_warp  = warp % Schedule::kRowWarps;
     const int k_slice   = warp / Schedule::kRowWarps;
     const int row_begin = row_block * kStoredRowsPerCta + row_warp * kStoredRowsPerWarp;
+    const std::uint64_t evict_pol =
+        Schedule::kCodeCache == Fp8CodeCache::EvictFirst ? l2::policy<l2::Evict::first>() : 0ull;
     float accumulators[kRows][kTile][Schedule::kAccumulatorChains] = {};
     using Pack = Fp8CodePack<Schedule::kValuesPerLane>;
     // `pinned` (pre-wait) loads use ld.global.cg, which ptxas keeps above the wait (pdl.cuh).
@@ -117,8 +147,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                                               ? Fp8CodeCache::EvictFirst
                                               : Fp8CodeCache::Streaming;
             codes[local_row] =
-                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row)
-                       : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row);
+                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row, evict_pol)
+                       : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row, evict_pol);
         }
     };
     const __nv_bfloat16* const activations = pdl_coherent(x);
@@ -211,6 +241,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         load_phase(slice_phase, early[slice_phase], true);
     }
     pdl_wait();
+    // Preload epilogue inputs (GrMix Xn, GrWrite X/inj) so DRAM/L2 latency hides behind weight math.
+    const auto preloaded =
+        simt_lane_preload<PairRows, kRows, kTile>(output, row_policy, row_begin, token0,
+                                                  live_tokens, k_slice, lane);
 #pragma unroll
     for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
         run_phase(slice_phase, early[slice_phase]);
@@ -222,11 +256,14 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         run_phase(slice_phase, row_codes);
     }
 
-    // totals[local_token * kRows + local_row]. Butterfly reduction: every lane holds every total,
-    // so lane l finishes token l of the tile and the epilogue's loads / stores (GrMix reads Xn,
-    // GrWrite updates X) run lane-parallel.
     static_assert(kTile <= 32);
-    float totals[kRows * kTile];
+    constexpr int kGroup         = output_row_group<Output>();
+    constexpr int kUnitsPerToken = kRows / kGroup;
+    constexpr int kTotalUnits    = kTile * kUnitsPerToken;
+    constexpr bool kHasPreload   = !std::is_same_v<decltype(preloaded), const std::nullptr_t>;
+    const Fp8RowScale scale{row_scales};
+
+    float raw[kCount];
 #pragma unroll
     for (int local_token = 0; local_token < kTile; ++local_token) {
 #pragma unroll
@@ -236,25 +273,147 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
                 total += accumulators[local_row][local_token][chain];
             }
-            totals[local_token * kRows + local_row] = warp_sum(total);
+            raw[local_token * kRows + local_row] = total;
         }
     }
-    if (!Reduce::template run<true>(reduce_storage, row_warp, k_slice, lane, totals)) return;
 
-    float row_totals[kRows];
+    if constexpr (Schedule::kKSplit > 1) {
+        if constexpr (kUseSum4) {
+            constexpr int kQuads = kCount / 4;
+            float qsum[kQuads];
 #pragma unroll
-    for (int local_token = 0; local_token < kTile; ++local_token) {
-        if (lane == local_token) {
+            for (int q = 0; q < kQuads; ++q) {
+                qsum[q] = warp_sum4(raw[4 * q], raw[4 * q + 1], raw[4 * q + 2], raw[4 * q + 3], lane);
+            }
+            if ((lane & 7) == 0) {
+                const int sub = lane >> 3;
 #pragma unroll
-            for (int local_row = 0; local_row < kRows; ++local_row) {
-                row_totals[local_row] = totals[local_token * kRows + local_row];
+                for (int q = 0; q < kQuads; ++q) {
+                    ksplit_buf[k_slice][row_warp][4 * q + sub] = qsum[q];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kCount; ++i) {
+                const float s = warp_sum(raw[i]);
+                if (lane == 0) ksplit_buf[k_slice][row_warp][i] = s;
             }
         }
-    }
-    const int token = token0 + lane;
-    if (lane < kTile && token < live_tokens) {
-        finish_token<PairRows>(output, row_policy, Fp8RowScale{row_scales}, row_begin, token,
-                               row_totals);
+        __syncthreads();
+        if (k_slice != 0) return;
+
+        if constexpr (!PairRows && kGroup == 1 && kTotalUnits <= kWarpSize) {
+            if (lane < kTotalUnits) {
+                const int local_token = lane / kRows;
+                const int local_row   = lane - local_token * kRows;
+                const int token       = token0 + local_token;
+                if (token < live_tokens) {
+                    float total = ksplit_buf[0][row_warp][lane];
+#pragma unroll
+                    for (int slice = 1; slice < Schedule::kKSplit; ++slice) {
+                        total += ksplit_buf[slice][row_warp][lane];
+                    }
+                    const int row = row_policy.weight_row(row_begin, local_row);
+                    if constexpr (kHasPreload) {
+                        output.store(row, token, total * scale(row), preloaded);
+                    } else {
+                        output.store(row, token, total * scale(row));
+                    }
+                }
+            }
+        } else if constexpr (!PairRows && kGroup == 4 && kTotalUnits <= kWarpSize) {
+            if (lane < kTotalUnits) {
+                const int local_token = lane / kUnitsPerToken;
+                const int local_group = lane - local_token * kUnitsPerToken;
+                const int token       = token0 + local_token;
+                if (token < live_tokens) {
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int idx = local_token * kRows + local_group * 4 + i;
+                        float total   = ksplit_buf[0][row_warp][idx];
+#pragma unroll
+                        for (int slice = 1; slice < Schedule::kKSplit; ++slice) {
+                            total += ksplit_buf[slice][row_warp][idx];
+                        }
+                        v[i] = total * scale(row_policy.weight_row(row_begin, local_group * 4 + i));
+                    }
+                    const int group_row = row_policy.weight_row(row_begin, local_group * 4);
+                    const float4 values = make_float4(v[0], v[1], v[2], v[3]);
+                    if constexpr (kHasPreload) {
+                        output.store_group4(group_row, token, values, preloaded);
+                    } else {
+                        output.store_group4(group_row, token, values);
+                    }
+                }
+            }
+        } else {
+            const int token = token0 + lane;
+            if (lane < kTile && token < live_tokens) {
+                float row_totals[kRows];
+#pragma unroll
+                for (int local_row = 0; local_row < kRows; ++local_row) {
+                    const int idx = lane * kRows + local_row;
+                    float total   = ksplit_buf[0][row_warp][idx];
+#pragma unroll
+                    for (int slice = 1; slice < Schedule::kKSplit; ++slice) {
+                        total += ksplit_buf[slice][row_warp][idx];
+                    }
+                    row_totals[local_row] = total;
+                }
+                finish_token<PairRows>(output, row_policy, scale, row_begin, token, row_totals);
+            }
+        }
+    } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 8) {
+        // Fast path for OutGrMix C2/C4/C8 (n8192_k256): 6 shuffles per token + 3 gather shuffles
+        // + preloaded Xn in lane t.
+        float qsum[kTile];
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            qsum[q] = warp_sum4(raw[4 * q], raw[4 * q + 1], raw[4 * q + 2], raw[4 * q + 3], lane);
+        }
+        float val = 0.0F;
+        const int sub_t = lane & 7;
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            if (sub_t == q) val = qsum[q];
+        }
+        const float v0 = val;
+        const float v1 = __shfl_down_sync(kFullWarpMask, val, 8);
+        const float v2 = __shfl_down_sync(kFullWarpMask, val, 16);
+        const float v3 = __shfl_down_sync(kFullWarpMask, val, 24);
+        const int token = token0 + lane;
+        if (lane < kTile && token < live_tokens) {
+            const float4 values =
+                make_float4(v0 * scale(row_policy.weight_row(row_begin, 0)),
+                            v1 * scale(row_policy.weight_row(row_begin, 1)),
+                            v2 * scale(row_policy.weight_row(row_begin, 2)),
+                            v3 * scale(row_policy.weight_row(row_begin, 3)));
+            const int group_row = row_policy.weight_row(row_begin, 0);
+            if constexpr (kHasPreload) {
+                output.store_group4(group_row, token, values, preloaded);
+            } else {
+                output.store_group4(group_row, token, values);
+            }
+        }
+    } else {
+        float totals[kCount];
+#pragma unroll
+        for (int i = 0; i < kCount; ++i) totals[i] = warp_sum(raw[i]);
+        float row_totals[kRows];
+#pragma unroll
+        for (int local_token = 0; local_token < kTile; ++local_token) {
+            if (lane == local_token) {
+#pragma unroll
+                for (int local_row = 0; local_row < kRows; ++local_row) {
+                    row_totals[local_row] = totals[local_token * kRows + local_row];
+                }
+            }
+        }
+        const int token = token0 + lane;
+        if (lane < kTile && token < live_tokens) {
+            finish_token<PairRows>(output, row_policy, scale, row_begin, token, row_totals);
+        }
     }
 }
 
