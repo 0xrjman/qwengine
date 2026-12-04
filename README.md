@@ -1,12 +1,12 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** (`RadixArk/Qwen4-35B-A3B-NVFP4`) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), based on `RadixArk/Qwen4-35B-A3B-NVFP4`) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
 
 Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + MTP draft layer in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
 ## Highlights
 
-- **Direct Hugging Face safetensors loading**: ~6 s cold load from `RadixArk/Qwen4-35B-A3B-NVFP4` (no repack step).
+- **Direct Hugging Face safetensors loading**: ~5 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step).
 - **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`, plus `0.42 GiB` for on-GPU-quantized MTP experts).
 - **FP8-row dense weights**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.26 GiB` VRAM; `--dense bf16` validation mode available).
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
@@ -16,7 +16,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 
 ## Measured Performance (RTX 5090, v0 baseline)
 
-Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `RadixArk/Qwen4-35B-A3B-NVFP4`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
 
 | Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` Prefill | `--spec auto` Decode | Spec Acceptance |
 |---|---:|---:|---:|---:|---|
@@ -31,7 +31,7 @@ Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `RadixArk/Qwen4-
 
 ## Quick Install (RTX 5090, Linux x86_64)
 
-No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `RadixArk/Qwen4-35B-A3B-NVFP4` (`46.9 GB`):
+No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.9 GB`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
@@ -72,7 +72,7 @@ ctest --preset dev --output-on-failure
 ## Download Checkpoint
 
 ```bash
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir /path/to/qwen4-nvfp4
+hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
 ```
 
 ## Usage

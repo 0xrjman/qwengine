@@ -101,6 +101,167 @@ __global__ void gather_rows_kernel(const uint8_t* src_codes, const __nv_bfloat16
   if (threadIdx.x == 0) dst_scales[row] = src_scales[src];
 }
 
+__global__ void ablate_delta_add_kernel(float* __restrict__ X, const float* __restrict__ delta,
+                                        const float* __restrict__ dir1,
+                                        const float* __restrict__ weight1_ptr,
+                                        const float* __restrict__ dir2,
+                                        const float* __restrict__ weight2_ptr) {
+  const int idx = blockIdx.x;  // t * 4 + s
+  const int tid = threadIdx.x;
+  const float w1 = *weight1_ptr;
+  const float w2 = (dir2 && weight2_ptr) ? *weight2_ptr : 0.0f;
+  const std::size_t base = std::size_t(idx) * dims::kHidden;
+  float* xrow = X + base;
+  const float* drow = delta + base;
+  if (w1 == 0.0f && w2 == 0.0f) {
+    for (int d = tid; d < dims::kHidden; d += blockDim.x) xrow[d] += drow[d];
+    return;
+  }
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  for (int d = tid; d < dims::kHidden; d += blockDim.x) {
+    const float v = drow[d];
+    if (w1 != 0.0f) acc1 += dir1[d] * v;
+    if (w2 != 0.0f) acc2 += dir2[d] * v;
+  }
+  __shared__ float smem1[256];
+  __shared__ float smem2[256];
+  smem1[tid] = acc1;
+  smem2[tid] = acc2;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      smem1[tid] += smem1[tid + stride];
+      smem2[tid] += smem2[tid + stride];
+    }
+    __syncthreads();
+  }
+  const float s1 = w1 * smem1[0];
+  const float s2 = w2 * smem2[0];
+  for (int d = tid; d < dims::kHidden; d += blockDim.x) {
+    float out = drow[d];
+    if (w1 != 0.0f) out -= s1 * dir1[d];
+    if (w2 != 0.0f) out -= s2 * dir2[d];
+    xrow[d] += out;
+  }
+}
+
+__global__ void log_softmax_topk_kernel(const float* __restrict__ logits, int32_t vocab, int32_t K,
+                                        float* __restrict__ out_vals,
+                                        int32_t* __restrict__ out_ids) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* x = logits + std::size_t(row) * vocab;
+  __shared__ float sval[256];
+  __shared__ int32_t sidx[256];
+
+  float local_max = -INFINITY;
+  for (int i = tid; i < vocab; i += 256) local_max = fmaxf(local_max, x[i]);
+  sval[tid] = local_max;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
+    __syncthreads();
+  }
+  const float rmax = sval[0];
+
+  float local_sum = 0.0f;
+  for (int i = tid; i < vocab; i += 256) local_sum += expf(x[i] - rmax);
+  sval[tid] = local_sum;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] += sval[tid + s];
+    __syncthreads();
+  }
+  const float lse = rmax + logf(sval[0]);
+
+  float prev_val = INFINITY;
+  int32_t prev_id = -1;
+  for (int k = 0; k < K; ++k) {
+    float bv = -INFINITY;
+    int32_t bi = vocab;
+    for (int i = tid; i < vocab; i += 256) {
+      const float v = x[i];
+      if ((v < prev_val || (v == prev_val && i > prev_id)) &&
+          (v > bv || (v == bv && i < bi))) {
+        bv = v;
+        bi = i;
+      }
+    }
+    sval[tid] = bv;
+    sidx[tid] = bi;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+      if (tid < s) {
+        const float ov = sval[tid + s];
+        const int32_t oi = sidx[tid + s];
+        if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+          sval[tid] = ov;
+          sidx[tid] = oi;
+        }
+      }
+      __syncthreads();
+    }
+    prev_val = sval[0];
+    prev_id = sidx[0];
+    if (tid == 0) {
+      out_vals[std::size_t(row) * K + k] = prev_val - lse;
+      out_ids[std::size_t(row) * K + k] = prev_id;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int32_t vocab,
+                                          const int32_t* __restrict__ ref_ids, int32_t K,
+                                          float* __restrict__ out_lp,
+                                          int32_t* __restrict__ out_argmax) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* x = logits + std::size_t(row) * vocab;
+  __shared__ float sval[256];
+  __shared__ int32_t sidx[256];
+
+  float bv = -INFINITY;
+  int32_t bi = vocab;
+  for (int i = tid; i < vocab; i += 256) {
+    const float v = x[i];
+    if (v > bv || (v == bv && i < bi)) {
+      bv = v;
+      bi = i;
+    }
+  }
+  sval[tid] = bv;
+  sidx[tid] = bi;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float ov = sval[tid + s];
+      const int32_t oi = sidx[tid + s];
+      if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+        sval[tid] = ov;
+        sidx[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  const float rmax = sval[0];
+  if (tid == 0 && out_argmax != nullptr) out_argmax[row] = sidx[0];
+
+  float local_sum = 0.0f;
+  for (int i = tid; i < vocab; i += 256) local_sum += expf(x[i] - rmax);
+  sval[tid] = local_sum;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] += sval[tid + s];
+    __syncthreads();
+  }
+  const float lse = rmax + logf(sval[0]);
+  const int32_t* ids = ref_ids + std::size_t(row) * K;
+  float* dst = out_lp + std::size_t(row) * K;
+  for (int k = tid; k < K; k += 256) dst[k] = x[ids[k]] - lse;
+}
+
 }  // namespace
 
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
@@ -147,6 +308,26 @@ void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, 
                      cudaStream_t s) {
   if (k % 16 != 0) throw std::invalid_argument("gather_fp8_rows: k must be a multiple of 16");
   gather_rows_kernel<<<rows, 128, 0, s>>>(src_codes, src_scales, vocab, k, dst_codes, dst_scales);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
+                           int32_t T, cudaStream_t s, const float* dir2, const float* weight2) {
+  ablate_delta_add_kernel<<<T * dims::kStreams, 256, 0, s>>>(X, delta, dir, weight, dir2, weight2);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int32_t K,
+                           float* out_vals, int32_t* out_ids, cudaStream_t s) {
+  log_softmax_topk_kernel<<<rows, 256, 0, s>>>(logits, vocab, K, out_vals, out_ids);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
+                             const int32_t* ref_ids, int32_t K, float* out_logprobs,
+                             int32_t* out_argmax, cudaStream_t s) {
+  log_softmax_gather_kernel<<<rows, 256, 0, s>>>(logits, vocab, ref_ids, K, out_logprobs,
+                                                 out_argmax);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -37,7 +37,7 @@ Commands
   help              This text.
 
 Settings: environment variables, or shell assignments in $CONFIG (the environment wins).
-  QWENGINE_MODEL_DIR      model folder (default \$ROOT/models/Qwen4-35B-A3B-NVFP4)
+  QWENGINE_MODEL_DIR      model folder (default \$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated)
   HOST, PORT              bind address (default 127.0.0.1, 8004)
   QWENGINE_CTX            context length in tokens (default 262144)
   QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default 4096)
@@ -95,7 +95,7 @@ profile_port='8004'
 profile_ctx='262144'
 profile_prefill_chunk='4096'
 profile_model_id='qwen4-35b-a3b'
-profile_directory='Qwen4-35B-A3B-NVFP4'
+profile_directory='Qwen4-35B-A3B-NVFP4-Abliterated'
 profile_flags=(--kv k8v8 --spec auto --default-max-tokens 32768 --model-id qwen4-35b-a3b)
 profile_required=(config.json generation_config.json model.safetensors.index.json tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json tokenizer-compat/chat_template.jinja)
 if [[ -r "$PROFILE" ]]; then

@@ -91,4 +91,19 @@ void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, 
                      int32_t rows, int32_t k, uint8_t* dst_codes, __nv_bfloat16* dst_scales,
                      cudaStream_t s);
 
+// Runtime directional ablation (rank-1 or rank-2 when dir2/weight2 non-null) on a 4-stream GR delta:
+//   X[t][s] += delta[t][s] - (*w1) * dot(d1, delta) * d1 - (*w2) * dot(d2, delta) * d2
+void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
+                           int32_t T, cudaStream_t s, const float* dir2 = nullptr,
+                           const float* weight2 = nullptr);
+
+// Exact FP32 log-softmax top-K extraction per row (out_vals FP32 [rows][K], out_ids I32 [rows][K]).
+void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int32_t K,
+                           float* out_vals, int32_t* out_ids, cudaStream_t s);
+
+// Exact FP32 log-softmax gathered at ref_ids [rows][K] plus row argmax [rows].
+void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
+                             const int32_t* ref_ids, int32_t K, float* out_logprobs,
+                             int32_t* out_argmax, cudaStream_t s);
+
 }  // namespace qwengine::model

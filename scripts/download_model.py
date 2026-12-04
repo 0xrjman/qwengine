@@ -2,12 +2,12 @@
 """Download and verify the pinned Qwen4-35B-A3B NVFP4 model for qwengine.
 
 Fetches the files listed in runtime-manifest.json at the pinned revision of
-RadixArk/Qwen4-35B-A3B-NVFP4 and checks each file's size and SHA-256 against the
+satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated and checks each file's size and SHA-256 against the
 manifest. Interrupted downloads resume. Files that do not match are moved to
 <model folder>.previous-<time>/, never deleted, and downloaded again.
 
-Target folder: --model-dir, else <--models-dir>/Qwen4-35B-A3B-NVFP4, else
-$QWENGINE_MODEL_DIR, else <repo>/models/Qwen4-35B-A3B-NVFP4.
+Target folder: --model-dir, else <--models-dir>/Qwen4-35B-A3B-NVFP4-Abliterated, else
+$QWENGINE_MODEL_DIR, else <repo>/models/Qwen4-35B-A3B-NVFP4-Abliterated.
 Exit status: 0 verified, 1 missing/mismatching files or download error.
 """
 import argparse
@@ -121,7 +121,7 @@ def main():
     parser.add_argument(
         "--models-dir",
         type=Path,
-        help="parent folder; the model goes into <DIR>/Qwen4-35B-A3B-NVFP4",
+        help="parent folder; the model goes into <DIR>/Qwen4-35B-A3B-NVFP4-Abliterated",
     )
     parser.add_argument(
         "--model-dir", type=Path, help="exact model folder, e.g. an existing download"

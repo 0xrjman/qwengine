@@ -13,8 +13,26 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 
 namespace qwengine::model {
+
+// Optional runtime directional ablation over residual-stream writes (used for Heretic search and
+// runtime sidecar serving; null during standard inference = zero overhead).
+struct RuntimeAblation {
+    const float* dir_attn  = nullptr;  // device FP32 [40][2048], unit vectors (rank-1)
+    const float* w_attn    = nullptr;  // device FP32 [40]
+    const float* dir_mlp   = nullptr;  // device FP32 [40][2048], unit vectors (rank-1)
+    const float* w_mlp     = nullptr;  // device FP32 [40]
+    const float* dir2_attn = nullptr;  // optional orthogonal rank-2 [40][2048]
+    const float* w2_attn   = nullptr;  // optional device FP32 [40]
+    const float* dir2_mlp  = nullptr;  // optional orthogonal rank-2 [40][2048]
+    const float* w2_mlp    = nullptr;  // optional device FP32 [40]
+    // Host-side active layer bitmasks used during eager Prefill to skip zero-weight layers
+    // bit-identically (Decode/Verify graphs always read device w_attn/w_mlp without recapture).
+    uint64_t attn_mask     = ~uint64_t(0);
+    uint64_t mlp_mask      = ~uint64_t(0);
+};
 
 enum class Pass : uint8_t { Prefill, Decode, Verify };
 
@@ -41,6 +59,7 @@ struct ForwardContext {
     // Auxiliary stream for short parallel branches inside a layer (GDN ab+gating, QSA indexer,
     // MoE shared expert).
     cudaStream_t aux_stream              = nullptr;
+    const RuntimeAblation* ablation      = nullptr;
 };
 
 class Forward {
@@ -51,6 +70,12 @@ public:
     Forward& operator=(const Forward&) = delete;
 
     void set_workspace(Workspace& workspace) noexcept { ctx_.ws = &workspace; }
+    void set_ablation(const RuntimeAblation* ablation) noexcept { ctx_.ablation = ablation; }
+    // Optional prefill probe: called after stream sync right after attn_gr (kind=0) and mlp_gr (kind=1)
+    // with ws.mix BF16 [T][2048] valid on device.
+    void set_gr_read_hook(std::function<void(int32_t layer, int32_t kind, int32_t T)> hook) {
+        gr_read_hook_ = std::move(hook);
+    }
 
     void embed(const StepIo& io, cudaStream_t s);
     void layer(int32_t l, const StepIo& io, cudaStream_t s);
@@ -76,7 +101,8 @@ private:
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s);
     void ple(const StepIo& io, cudaStream_t s);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s);
-    void qsa(const QsaWeights& w, int32_t cache, float* X, const StepIo& io, cudaStream_t s);
+    void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
+             cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s);
 
     cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
@@ -88,6 +114,7 @@ private:
     bool bg_pending_      = false;
     cudaEvent_t aux_fork_ = nullptr;
     cudaEvent_t aux_join_ = nullptr;
+    std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
 };
 
 }  // namespace qwengine::model

@@ -15,8 +15,8 @@ Usage: bash scripts/install.sh [--download-only | --update-from COMMIT]
 Without options: check the system, install uv (into .tools/ when missing), the installer's
 Python environment in .tools/venv/ (CMake, Ninja and huggingface_hub), the CUDA 13.4 toolkit
 with cuBLAS in .cuda-toolkit/, build qwengine (qwengine-serve, qwengine, qwengine-bench) into
-build-install/, then download and verify the pinned model (RadixArk/Qwen4-35B-A3B-NVFP4,
-about 46.9 GB) into models/Qwen4-35B-A3B-NVFP4. The server runs without Python or PyTorch.
+build-install/, then download and verify the pinned model (satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated,
+about 46.9 GB) into models/Qwen4-35B-A3B-NVFP4-Abliterated. The server runs without Python or PyTorch.
 
 --download-only    only what downloading needs (uv, .tools/venv with huggingface_hub), then
                    download or resume the model; menu option 2.
