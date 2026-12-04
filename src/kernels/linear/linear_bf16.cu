@@ -78,9 +78,17 @@ void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     if constexpr (kPair) rows.intermediate = w.n / 2;
     const int stored = kPair ? w.n / 2 : w.n;
     const int blocks = div_up(stored, kStoredPerCta);
-    CUDA_CHECK(pdl_launch(detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, kPair>,
-                          dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.n, w.k, tokens,
-                          Traits::make(ep, w.n), rows));
+    if (tokens == Tokens) {
+        CUDA_CHECK(pdl_launch(
+            detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, kPair, true>,
+            dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.n, w.k, Tokens,
+            Traits::make(ep, w.n), rows));
+    } else {
+        CUDA_CHECK(pdl_launch(
+            detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, kPair, false>,
+            dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.n, w.k, tokens,
+            Traits::make(ep, w.n), rows));
+    }
 }
 
 template <int R, int RW, int KS, LinearEpilogue Kind>

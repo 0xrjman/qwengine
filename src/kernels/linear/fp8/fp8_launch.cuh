@@ -46,10 +46,17 @@ void launch_fp8_simt(const Fp8Call& call) {
     constexpr int blocks = Geometry::kOutputRows / Schedule::kRowsPerCta *
                            ((Capacity + Schedule::kTokenTile - 1) / Schedule::kTokenTile);
     const auto output = Traits::make(*call.epilogue, Geometry::kOutputRows);
-    CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output, Rows,
-                                          kPair, !FullColumns>,
-                          dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
-                          call.scales, output, Rows{}, int(call.tokens)));
+    if (FullColumns || call.tokens == Capacity) {
+        CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
+                                              Rows, kPair, false>,
+                              dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,
+                              call.codes, call.scales, output, Rows{}, Capacity));
+    } else {
+        CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
+                                              Rows, kPair, true>,
+                              dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,
+                              call.codes, call.scales, output, Rows{}, int(call.tokens)));
+    }
 }
 
 // Splits T into launches of at most Chunk tokens; Select(count) picks each launch.

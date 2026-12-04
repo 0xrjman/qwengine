@@ -10,6 +10,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/score_id_order.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -195,13 +196,16 @@ __device__ __forceinline__ std::uint64_t slot_mask(int e, int lo, int hi) {
 // --------------------------------------------------------------------------------------- router
 // One warp per token: FP32 softmax over 256 logits, top-8 (ties -> lower id), renormalize.
 
-__global__ void moe_route_decode_kernel(const float* __restrict__ logits, std::int32_t ld,
-                                        std::int32_t M, std::int32_t* __restrict__ idx,
-                                        float* __restrict__ wts) {
-    const int t = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    pdl_wait();
+__global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __restrict__ logits,
+                                                              std::int32_t ld, std::int32_t M,
+                                                              std::int32_t* __restrict__ idx,
+                                                              float* __restrict__ wts) {
+    // moe_up_decode waits on pdl_wait() before touching idx, so triggering early lets its CTAs
+    // schedule onto SMs while router_gemv completes and softmax/top-8 runs.
     pdl_trigger();
+    const int t    = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    pdl_wait();
     if (t >= M) return;
     const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(t) * ld;
 
@@ -225,37 +229,40 @@ __global__ void moe_route_decode_kernel(const float* __restrict__ logits, std::i
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
     const float inv_sum = 1.0f / psum;
+
+    std::uint64_t keys[8];
+    std::uint64_t my_best = 0ull;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] *= inv_sum;
+    for (int i = 0; i < 8; ++i) {
+        const float prob = p[i] * inv_sum;
+        const std::uint64_t key = score_id_order_key(prob, lane + i * 32);
+        keys[i] = key;
+        if (key > my_best) my_best = key;
+    }
 
     int sel_e[TOPK];
     float sel_w[TOPK];
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
-        float best = -INFINITY;
-        int be = E;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int id = lane + i * 32;
-            if (p[i] > best || (p[i] == best && id < be)) {
-                best = p[i];
-                be = id;
-            }
-        }
+        std::uint64_t win = my_best;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
-            const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-            if (ob > best || (ob == best && oe < be)) {
-                best = ob;
-                be = oe;
-            }
+            const std::uint64_t other = __shfl_xor_sync(0xffffffffu, win, o);
+            if (other > win) win = other;
         }
-        sel_e[k] = be;
-        sel_w[k] = best;
+        sel_e[k] = id_from_order_key(win);
+        sel_w[k] = score_from_order_key(win);
+        if (my_best == win) {
+            std::uint64_t next = 0ull;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (lane + i * 32 == be) p[i] = -INFINITY;
+            for (int i = 0; i < 8; ++i) {
+                if (keys[i] == win) {
+                    keys[i] = 0ull;
+                } else if (keys[i] > next) {
+                    next = keys[i];
+                }
+            }
+            my_best = next;
         }
     }
 
@@ -380,7 +387,7 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     constexpr int CB = K / 2, SB = K / 16;
     constexpr int kPartStages = MaxM <= 4 ? 2 : 1;
     __shared__ float part[kPartStages][DOWN_WARPS][32][4];
-    __shared__ float ybuf[TOPK * MaxM][TILE][MaxM];
+    __shared__ float ybuf[TOPK * MaxM][MaxM][TILE];
     __shared__ int uexp[TOPK * MaxM];
     __shared__ unsigned long long umask[TOPK * MaxM];
     __shared__ std::uint8_t slot_u[TOPK * MaxM];
@@ -478,14 +485,17 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                 for (int v = 0; v < 4; ++v) s[v] += part[st][pp * DOWN_GROUPS + j][lane][v];
 #pragma unroll
             for (int v = 0; v < 4; ++v) s[v] *= wf;
-            float(&y)[TILE][MaxM] = ybuf[base + pp];
-            if (2 * t < MaxM) {
-                y[g][2 * t] = s[0];
-                y[g + 8][2 * t] = s[2];
+            float(&y)[MaxM][TILE] = ybuf[base + pp];
+            const int n0 = 2 * t;
+            const int n1 = 2 * t + 1;
+            const int sw = (n0 & 2) << 2;
+            if (n0 < MaxM) {
+                y[n0][g ^ sw]       = s[0];
+                y[n0][(g + 8) ^ sw] = s[2];
             }
-            if (2 * t + 1 < MaxM) {
-                y[g][2 * t + 1] = s[1];
-                y[g + 8][2 * t + 1] = s[3];
+            if (n1 < MaxM) {
+                y[n1][g ^ sw]       = s[1];
+                y[n1][(g + 8) ^ sw] = s[3];
             }
         }
         if constexpr (kPartStages == 1) {
@@ -500,11 +510,12 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         const int r = threadIdx.x & (TILE - 1);
         const int n = threadIdx.x / TILE;
         const int ch = tile * TILE + r;
+        const int r_sw = r ^ ((n & 2) << 2);
         float acc = 0.f;
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             const int sl = n * TOPK + k;
-            acc = fmaf(ld_dep(wts + sl), ybuf[slot_u[sl]][r][n], acc);
+            acc = fmaf(ld_dep(wts + sl), ybuf[slot_u[sl]][n][r_sw], acc);
         }
         if (y_shared != nullptr) acc += pre_ys;
         float* xbase = X + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
@@ -561,9 +572,8 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
     require(M >= 1 && M <= MAXM, "moe_route_decode: M must be in 1..8");
     require(router_logits && idx && wts, "moe_route_decode: null pointer");
     require(router_ld >= E, "moe_route_decode: router_ld < 256");
-    const int blocks = (M + 7) / 8;
-    launch_pdl(moe_route_decode_kernel, dim3(blocks), 256, /*pdl=*/true, stream, router_logits,
-               router_ld, M, idx, wts);
+    launch_pdl(moe_route_decode_kernel, dim3(static_cast<unsigned>(M)), 32, /*pdl=*/true, stream,
+               router_logits, router_ld, M, idx, wts);
 }
 
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,

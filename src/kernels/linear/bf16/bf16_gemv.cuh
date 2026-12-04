@@ -48,11 +48,12 @@ __device__ __forceinline__ uint4 load_bf16_weight_cg(const __nv_bfloat16* p) {
 // Programmatic dependent (pdl.cuh): each lane's first weight step loads via ld.global.cg before
 // pdl_wait() (pinned above the wait), the activations after it; accumulation order is unchanged.
 template <int Tokens, int RowsPerWarp, int RowWarps, int KSplit, class Output, class RowPolicy,
-          bool PairRows>
+          bool PairRows, bool FullTokens = false>
 __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
     std::int32_t n, std::int32_t k, std::int32_t live_tokens, Output output,
     RowPolicy row_policy) {
+    if constexpr (FullTokens) live_tokens = Tokens;
     constexpr int kStoredPerWarp = PairRows ? RowsPerWarp / 2 : RowsPerWarp;
     using Reduce                 = WarpKSplitReduce<KSplit, RowWarps, RowsPerWarp * Tokens>;
     __shared__ typename Reduce::Storage reduce_storage;
@@ -99,7 +100,7 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
         }
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-            const int source = t < live_tokens ? t : live_tokens - 1;
+            const int source = FullTokens ? t : (t < live_tokens ? t : live_tokens - 1);
             const uint4 packed =
                 load_vec<uint4>(xs + static_cast<std::int64_t>(source) * k + kk);
             const float2 a = bf16x2_bits_to_float2(packed.x);
@@ -143,7 +144,7 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
             for (int r = 0; r < RowsPerWarp; ++r) row_totals[r] = totals[t * RowsPerWarp + r];
         }
     }
-    if (lane < Tokens && lane < live_tokens) {
+    if (lane < Tokens && (FullTokens || lane < live_tokens)) {
         finish_token<PairRows>(output, row_policy, Bf16UnitScale{}, row_begin, lane, row_totals, n);
     }
 }

@@ -31,9 +31,9 @@ using Geometry = qsa::KvGeometry;
 
 constexpr int kWarps        = 4;
 constexpr int kThreads      = kWarps * 32;
-constexpr int kRows         = 16;  // MMA rows: 12 query heads of one KV head, padded
-// 32-key chunks keep the CTA at ~46 KB of shared memory: two CTAs per SM within sm_120's
-// 100 KB per SM (99 KB per CTA).
+constexpr bool kHalfGroup   = qsa::kGroup <= 8;  // 8 query heads/KV head -> only upper 8 MMA rows exist
+constexpr int kRows         = kHalfGroup ? 8 : 16;  // stored smem rows for Q, S, P
+// 32-key chunks keep the CTA well within 2 CTAs/SM on sm_120's 100 KB smem.
 constexpr int kChunkKeys    = 32;
 constexpr int kD            = qsa::kHeadDim;
 constexpr int kStride       = kD + 8;           // halves per smem row (528 B: conflict-free ldmatrix)
@@ -79,6 +79,10 @@ struct Elem<QsaKvFormat::BF16> {
     __device__ static void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
         mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
     }
+    __device__ static void mma_half(float (&c)[2], const unsigned (&a)[2], unsigned b0, unsigned b1) {
+        float z2 = 0.0f, z3 = 0.0f;
+        mma_bf16(c[0], c[1], z2, z3, a[0], 0u, a[1], 0u, b0, b1);
+    }
 };
 template <>
 struct Elem<QsaKvFormat::K8V4> {
@@ -89,6 +93,10 @@ struct Elem<QsaKvFormat::K8V4> {
     __device__ static float2 unpack(unsigned bits) { return __half22float2(half2_from_bits(bits)); }
     __device__ static void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
         mma_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+    }
+    __device__ static void mma_half(float (&c)[2], const unsigned (&a)[2], unsigned b0, unsigned b1) {
+        float z2 = 0.0f, z3 = 0.0f;
+        mma_f16(c[0], c[1], z2, z3, a[0], 0u, a[1], 0u, b0, b1);
     }
 };
 template <>
@@ -165,7 +173,21 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         const __half* planes_scales[2] = {static_cast<const __half*>(cache.k_scale),
                                         static_cast<const __half*>(cache.v_scale)};
         int4 codes[2][kLoads];
-        __half scales[2][kLoads];
+        // One warp loads the 32 per-key K and V row scales (eliminates 16x redundant scale loads
+        // and 8 scale registers per thread).
+        if (thread < kChunkKeys) {
+            const int p = pos[thread];
+            if (p >= 0) {
+                const int page       = paged_kv_physical_page(p);
+                const int off        = p & kPagedKVPageMask;
+                const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
+                kscale[thread]       = __half2float(planes_scales[0][si]);
+                vscale[thread]       = __half2float(planes_scales[1][si]);
+            } else {
+                kscale[thread] = 0.0f;
+                vscale[thread] = 0.0f;
+            }
+        }
 #pragma unroll
         for (int operand = 0; operand < 2; ++operand) {
 #pragma unroll
@@ -179,10 +201,8 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                     const int off  = p & kPagedKVPageMask;
                     codes[operand][j]  = load_vec<int4>(planes_codes[operand] +
                                                         kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
-                    scales[operand][j] = planes_scales[operand][kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)];
                 } else {
                     codes[operand][j]  = make_int4(0, 0, 0, 0);
-                    scales[operand][j] = __float2half_rn(0.0f);
                 }
             }
         }
@@ -200,7 +220,6 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                     const __half2 value = kv_cache_fp8_code2_to_half2(c2[i]);
                     h[i]                = load_vec<unsigned>(&value);
                 }
-                if (part == 0) (operand == 0 ? kscale : vscale)[key] = __half2float(scales[operand][j]);
                 __half* dst = (operand == 0 ? sk : sv) + key * kStride + part * 16;
                 store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
                 store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
@@ -216,9 +235,18 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         constexpr int kKLoads = kChunkKeys * kKParts / kThreads;  // 8
         constexpr int kVLoads = kChunkKeys * kVParts / kThreads;  // 4
         int4 kc[kKLoads];
-        __half ks[kKLoads];
         int4 vc[kVLoads];
         std::uint16_t vs[kVLoads];
+        if (thread < kChunkKeys) {
+            const int p = pos[thread];
+            if (p >= 0) {
+                const int page = paged_kv_physical_page(p);
+                const int off  = p & kPagedKVPageMask;
+                kscale[thread] = __half2float(k_scales[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
+            } else {
+                kscale[thread] = 0.0f;
+            }
+        }
 #pragma unroll
         for (int j = 0; j < kKLoads; ++j) {
             const int idx  = thread + j * kThreads;
@@ -230,10 +258,8 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                 const int off  = p & kPagedKVPageMask;
                 kc[j] = load_vec<int4>(k_codes + kv_cache_fp8_code_index<Geometry>(page, kv_head,
                                                                                    part * 16, off));
-                ks[j] = k_scales[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)];
             } else {
                 kc[j] = make_int4(0, 0, 0, 0);
-                ks[j] = __float2half_rn(0.0f);
             }
         }
 #pragma unroll
@@ -266,7 +292,6 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                 const __half2 value = kv_cache_fp8_code2_to_half2(codes[i]);
                 h[i]                = load_vec<unsigned>(&value);
             }
-            if (part == 0) kscale[key] = __half2float(ks[j]);
             __half* dst = sk + key * kStride + part * 16;
             store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
             store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
@@ -388,18 +413,27 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         }
     }
     __syncthreads();
-    unsigned qa[kD / 16][4];
-    unsigned ql[kRotated<Format> ? kD / 16 : 1][4];
+    constexpr int kQRegs = kHalfGroup ? 2 : 4;
+    unsigned qa[kD / 16][kQRegs];
+    unsigned ql[kRotated<Format> ? kD / 16 : 1][kQRegs];
 #pragma unroll
     for (int ks = 0; ks < kD / 16; ++ks) {
-        const int offset = (lane & 15) * kStride + ks * 16 + (lane >> 4) * 8;
-        ldmatrix_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], smem_addr(sq + offset));
-        if constexpr (kRotated<Format>) {
-            ldmatrix_x4(ql[ks][0], ql[ks][1], ql[ks][2], ql[ks][3], smem_addr(sq_lo + offset));
+        if constexpr (kHalfGroup) {
+            const int offset = (lane & 7) * kStride + ks * 16 + ((lane >> 3) & 1) * 8;
+            ldmatrix_x2(qa[ks][0], qa[ks][1], smem_addr(sq + offset));
+            if constexpr (kRotated<Format>) {
+                ldmatrix_x2(ql[ks][0], ql[ks][1], smem_addr(sq_lo + offset));
+            }
+        } else {
+            const int offset = (lane & 15) * kStride + ks * 16 + (lane >> 4) * 8;
+            ldmatrix_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], smem_addr(sq + offset));
+            if constexpr (kRotated<Format>) {
+                ldmatrix_x4(ql[ks][0], ql[ks][1], ql[ks][2], ql[ks][3], smem_addr(sq_lo + offset));
+            }
         }
     }
 
-    float o[8][4] = {};
+    float o[8][kHalfGroup ? 2 : 4] = {};
     // Softmax row state, owned by the 8 threads of row thread >> 3.
     const int srow = thread >> 3;
     const int ssub = thread & 7;
@@ -418,18 +452,27 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
 
         // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
         {
-            float acc[4] = {};
+            float acc[kHalfGroup ? 2 : 4] = {};
 #pragma unroll
             for (int ks = 0; ks < kD / 16; ks += 2) {
                 const int key = warp * 8 + (lane & 7);
                 const int col = ks * 16 + (lane >> 3) * 8;
                 unsigned b0, b1, b2, b3;
                 ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
-                E::mma(acc, qa[ks], b0, b1);
-                E::mma(acc, qa[ks + 1], b2, b3);
-                if constexpr (kRotated<Format>) {
-                    E::mma(acc, ql[ks], b0, b1);
-                    E::mma(acc, ql[ks + 1], b2, b3);
+                if constexpr (kHalfGroup) {
+                    E::mma_half(acc, qa[ks], b0, b1);
+                    E::mma_half(acc, qa[ks + 1], b2, b3);
+                    if constexpr (kRotated<Format>) {
+                        E::mma_half(acc, ql[ks], b0, b1);
+                        E::mma_half(acc, ql[ks + 1], b2, b3);
+                    }
+                } else {
+                    E::mma(acc, qa[ks], b0, b1);
+                    E::mma(acc, qa[ks + 1], b2, b3);
+                    if constexpr (kRotated<Format>) {
+                        E::mma(acc, ql[ks], b0, b1);
+                        E::mma(acc, ql[ks + 1], b2, b3);
+                    }
                 }
             }
             const int key = warp * 8 + 2 * c;
@@ -441,7 +484,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             const float s0 = key < valid ? acc[0] * scale0 : -INFINITY;
             const float s1 = key + 1 < valid ? acc[1] * scale1 : -INFINITY;
             store_vec(ss + g * kSStride + key, make_float2(s0, s1));
-            if constexpr (qsa::kGroup > 8) {
+            if constexpr (!kHalfGroup) {
                 const float s2 = key < valid ? acc[2] * scale0 : -INFINITY;
                 const float s3 = key + 1 < valid ? acc[3] * scale1 : -INFINITY;
                 store_vec(ss + (g + 8) * kSStride + key, make_float2(s2, s3));
@@ -499,32 +542,45 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         // O = alpha * O + P V for this warp's 64 dims.
         {
             const float alpha0 = salpha[g];
-            const float alpha1 = qsa::kGroup > 8 ? salpha[g + 8] : 0.0f;
+            const float alpha1 = !kHalfGroup ? salpha[g + 8] : 0.0f;
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 o[nt][0] *= alpha0;
                 o[nt][1] *= alpha0;
-                if constexpr (qsa::kGroup > 8) {
+                if constexpr (!kHalfGroup) {
                     o[nt][2] *= alpha1;
                     o[nt][3] *= alpha1;
                 }
             }
 #pragma unroll
             for (int kk = 0; kk < kChunkKeys / 16; ++kk) {
-                const int offset = (lane & 15) * kPStride + kk * 16 + (lane >> 4) * 8;
-                unsigned pa[4], pl[4];
-                ldmatrix_x4(pa[0], pa[1], pa[2], pa[3], smem_addr(sp + offset));
-                ldmatrix_x4(pl[0], pl[1], pl[2], pl[3], smem_addr(sp_lo + offset));
+                unsigned pa[kQRegs], pl[kQRegs];
+                if constexpr (kHalfGroup) {
+                    const int offset = (lane & 7) * kPStride + kk * 16 + ((lane >> 3) & 1) * 8;
+                    ldmatrix_x2(pa[0], pa[1], smem_addr(sp + offset));
+                    ldmatrix_x2(pl[0], pl[1], smem_addr(sp_lo + offset));
+                } else {
+                    const int offset = (lane & 15) * kPStride + kk * 16 + (lane >> 4) * 8;
+                    ldmatrix_x4(pa[0], pa[1], pa[2], pa[3], smem_addr(sp + offset));
+                    ldmatrix_x4(pl[0], pl[1], pl[2], pl[3], smem_addr(sp_lo + offset));
+                }
 #pragma unroll
                 for (int np = 0; np < 4; ++np) {
                     const int key = kk * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
                     const int dim = warp * 64 + np * 16 + ((lane >> 4) << 3);
                     unsigned b0, b1, b2, b3;
                     ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kStride + dim));
-                    E::mma(o[2 * np], pa, b0, b1);
-                    E::mma(o[2 * np + 1], pa, b2, b3);
-                    E::mma(o[2 * np], pl, b0, b1);
-                    E::mma(o[2 * np + 1], pl, b2, b3);
+                    if constexpr (kHalfGroup) {
+                        E::mma_half(o[2 * np], pa, b0, b1);
+                        E::mma_half(o[2 * np + 1], pa, b2, b3);
+                        E::mma_half(o[2 * np], pl, b0, b1);
+                        E::mma_half(o[2 * np + 1], pl, b2, b3);
+                    } else {
+                        E::mma(o[2 * np], pa, b0, b1);
+                        E::mma(o[2 * np + 1], pa, b2, b3);
+                        E::mma(o[2 * np], pl, b0, b1);
+                        E::mma(o[2 * np + 1], pl, b2, b3);
+                    }
                 }
             }
         }
@@ -542,7 +598,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             for (int nt = 0; nt < 8; ++nt) {
                 o[nt][0] *= u_final;
                 o[nt][1] *= u_final;
-                if constexpr (qsa::kGroup > 8) {
+                if constexpr (!kHalfGroup) {
                     o[nt][2] *= u_final;
                     o[nt][3] *= u_final;
                 }
@@ -552,7 +608,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         for (int nt = 0; nt < 8; ++nt) {
             const int dim = warp * 64 + nt * 8 + 2 * c;
             if (g < qsa::kGroup) store_vec(dst + g * kD + dim, make_float2(o[nt][0], o[nt][1]));
-            if constexpr (qsa::kGroup > 8) {
+            if constexpr (!kHalfGroup) {
                 if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
             }
         }
@@ -561,17 +617,17 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         __syncthreads();  // all PV reads of sk/sv done; sl visible
         float* so = reinterpret_cast<float*>(sk);
         float inv0 = 1.0f / sl[g];
-        float inv1 = qsa::kGroup > 8 ? (1.0f / sl[g + 8]) : 0.0f;
+        float inv1 = !kHalfGroup ? (1.0f / sl[g + 8]) : 0.0f;
         if constexpr (Format == QsaKvFormat::K8V8) {
             const float u_final = *su_cur;
             inv0 = u_final / sl[g];
-            if constexpr (qsa::kGroup > 8) inv1 = u_final / sl[g + 8];
+            if constexpr (!kHalfGroup) inv1 = u_final / sl[g + 8];
         }
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const int dim = warp * 64 + nt * 8 + 2 * c;
             store_vec(so + g * kOStride + dim, make_float2(o[nt][0] * inv0, o[nt][1] * inv0));
-            if constexpr (qsa::kGroup > 8) {
+            if constexpr (!kHalfGroup) {
                 store_vec(so + (g + 8) * kOStride + dim, make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
             }
         }
