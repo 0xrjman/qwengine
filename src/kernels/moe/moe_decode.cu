@@ -206,6 +206,8 @@ __global__ void moe_route_decode_kernel(const float* __restrict__ logits, std::i
                                         float* __restrict__ wts) {
     const int t = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    pdl_wait();
+    pdl_trigger();
     if (t >= M) return;
     const float* row = logits + static_cast<std::int64_t>(t) * ld;
 
@@ -500,8 +502,8 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
     require(router_logits && idx && wts, "moe_route_decode: null pointer");
     require(router_ld >= E, "moe_route_decode: router_ld < 256");
     const int blocks = (M + 7) / 8;
-    moe_route_decode_kernel<<<blocks, 256, 0, stream>>>(router_logits, router_ld, M, idx, wts);
-    CUDA_CHECK(cudaGetLastError());
+    launch_pdl(moe_route_decode_kernel, dim3(blocks), 256, /*pdl=*/true, stream, router_logits,
+               router_ld, M, idx, wts);
 }
 
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
