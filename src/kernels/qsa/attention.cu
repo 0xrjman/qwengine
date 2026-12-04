@@ -58,7 +58,8 @@ struct SharedLayout {
     static constexpr int l      = alpha + kRows * 4;
     static constexpr int kscale = l + kRows * 4;
     static constexpr int vscale = kscale + kChunkKeys * 4;
-    static constexpr int bytes  = vscale + kChunkKeys * 4;
+    static constexpr int u_cur  = vscale + kChunkKeys * 4;
+    static constexpr int bytes  = u_cur + 4;
 };
 static_assert(kRows * kOStride * 4 <= kChunkKeys * kStride * 2, "output staging reuses sK");
 
@@ -325,6 +326,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     float* sl    = reinterpret_cast<float*>(smem + SharedLayout::l);
     float* skscale = reinterpret_cast<float*>(smem + SharedLayout::kscale);
     float* svscale = reinterpret_cast<float*>(smem + SharedLayout::vscale);
+    float* su_cur  = reinterpret_cast<float*>(smem + SharedLayout::u_cur);
 
     // Programmatic dependent (pdl.cuh): everything it reads comes from earlier kernels.
     pdl_trigger();
@@ -351,13 +353,11 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     const std::int64_t unit = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits + split;
 
     if constexpr (Split) {
-        if (chunk_begin >= chunk_end) {  // no keys: weight 0 and a zero partial for the merge
+        if (chunk_begin >= chunk_end) {  // no keys: publish empty ml; merge skips part_o
             if (thread < qsa::kGroup) {
                 part_ml[(unit * qsa::kGroup + thread) * 2]     = -INFINITY;
                 part_ml[(unit * qsa::kGroup + thread) * 2 + 1] = 0.0f;
             }
-            float4* dst = reinterpret_cast<float4*>(part_o + unit * qsa::kGroup * kD);
-            for (int i = thread; i < qsa::kGroup * kD / 4; i += kThreads) dst[i] = make_float4(0.f, 0.f, 0.f, 0.f);
             return;
         }
     }
@@ -440,15 +440,18 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             }
             const float s0 = key < valid ? acc[0] * scale0 : -INFINITY;
             const float s1 = key + 1 < valid ? acc[1] * scale1 : -INFINITY;
-            const float s2 = key < valid ? acc[2] * scale0 : -INFINITY;
-            const float s3 = key + 1 < valid ? acc[3] * scale1 : -INFINITY;
             store_vec(ss + g * kSStride + key, make_float2(s0, s1));
-            store_vec(ss + (g + 8) * kSStride + key, make_float2(s2, s3));
+            if constexpr (qsa::kGroup > 8) {
+                const float s2 = key < valid ? acc[2] * scale0 : -INFINITY;
+                const float s3 = key + 1 < valid ? acc[3] * scale1 : -INFINITY;
+                store_vec(ss + (g + 8) * kSStride + key, make_float2(s2, s3));
+            }
         }
         __syncthreads();
 
-        // Online softmax over the chunk: 8 threads per row, 4 keys each.
-        {
+        // Online softmax over the chunk: 8 threads per row, 4 keys each. Warps with srow >= kGroup
+        // are padded zero rows and skip all softmax/exp2f/pack work uniformly (no warp divergence).
+        if (srow < qsa::kGroup) {
             const float4 a = load_vec<float4>(ss + srow * kSStride + ssub * 4);
             const float s4[4] = {a.x, a.y, a.z, a.w};
             float m_local = fmaxf(fmaxf(s4[0], s4[1]), fmaxf(s4[2], s4[3]));
@@ -474,13 +477,12 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             if constexpr (Format == QsaKvFormat::K8V8) {
                 // Fold each key's V scale into its probability, relative to the chunk's largest
                 // scale u, so the FP16 halves stay in [0, 1]; rescale O from the old unit to u.
-                float u = 0.0f;
-#pragma unroll 8
-                for (int i = 0; i < kChunkKeys; ++i) u = fmaxf(u, svscale[i]);
+                float u = warp_max(svscale[lane]);
                 if (u == 0.0f) u = u_run;  // all-zero V rows: every scaled probability is 0
+                const float inv_u = 1.0f / u;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] / u;
-                alpha_out = alpha * (u_run / u);
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
+                alpha_out = alpha * (u_run * inv_u);
                 u_run     = u;
             }
             const unsigned hi[2] = {E::pack(p[0], p[1]), E::pack(p[2], p[3])};
@@ -490,19 +492,22 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             store_vec(sp_lo + srow * kPStride + ssub * 4,
                       make_uint2(E::pack(p[0] - h0.x, p[1] - h0.y), E::pack(p[2] - h1.x, p[3] - h1.y)));
             if (ssub == 0) salpha[srow] = alpha_out;
+            if (thread == 0) *su_cur = u_run;
         }
         __syncthreads();
 
         // O = alpha * O + P V for this warp's 64 dims.
         {
             const float alpha0 = salpha[g];
-            const float alpha1 = salpha[g + 8];
+            const float alpha1 = qsa::kGroup > 8 ? salpha[g + 8] : 0.0f;
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 o[nt][0] *= alpha0;
                 o[nt][1] *= alpha0;
-                o[nt][2] *= alpha1;
-                o[nt][3] *= alpha1;
+                if constexpr (qsa::kGroup > 8) {
+                    o[nt][2] *= alpha1;
+                    o[nt][3] *= alpha1;
+                }
             }
 #pragma unroll
             for (int kk = 0; kk < kChunkKeys / 16; ++kk) {
@@ -532,33 +537,43 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         }
         float* dst = part_o + unit * qsa::kGroup * kD;
         if constexpr (Format == QsaKvFormat::K8V8) {
+            const float u_final = *su_cur;
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
-#pragma unroll
-                for (int i = 0; i < 4; ++i) o[nt][i] *= u_run;
+                o[nt][0] *= u_final;
+                o[nt][1] *= u_final;
+                if constexpr (qsa::kGroup > 8) {
+                    o[nt][2] *= u_final;
+                    o[nt][3] *= u_final;
+                }
             }
         }
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const int dim = warp * 64 + nt * 8 + 2 * c;
             if (g < qsa::kGroup) store_vec(dst + g * kD + dim, make_float2(o[nt][0], o[nt][1]));
-            if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
+            if constexpr (qsa::kGroup > 8) {
+                if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
+            }
         }
     } else {
-        if (ssub == 0) sl[srow] = l_run;
+        if (ssub == 0 && srow < qsa::kGroup) sl[srow] = l_run;
         __syncthreads();  // all PV reads of sk/sv done; sl visible
         float* so = reinterpret_cast<float*>(sk);
         float inv0 = 1.0f / sl[g];
-        float inv1 = 1.0f / sl[g + 8];
+        float inv1 = qsa::kGroup > 8 ? (1.0f / sl[g + 8]) : 0.0f;
         if constexpr (Format == QsaKvFormat::K8V8) {
-            inv0 = u_run / sl[g];
-            inv1 = u_run / sl[g + 8];
+            const float u_final = *su_cur;
+            inv0 = u_final / sl[g];
+            if constexpr (qsa::kGroup > 8) inv1 = u_final / sl[g + 8];
         }
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const int dim = warp * 64 + nt * 8 + 2 * c;
             store_vec(so + g * kOStride + dim, make_float2(o[nt][0] * inv0, o[nt][1] * inv0));
-            store_vec(so + (g + 8) * kOStride + dim, make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
+            if constexpr (qsa::kGroup > 8) {
+                store_vec(so + (g + 8) * kOStride + dim, make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
+            }
         }
         __syncthreads();
         for (int row = warp; row < qsa::kGroup; row += kWarps) {
@@ -582,6 +597,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     __shared__ float weight[kMaxSplits];
     __shared__ float row_values[kD];
     __shared__ float inv_total;
+    __shared__ int active_end;
     pdl_trigger();
     pdl_wait();
     part_o  = pdl_coherent(part_o);
@@ -595,18 +611,20 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     const int row     = head % qsa::kGroup;
     const std::int64_t base = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits;
     const float* src = part_o + (base * qsa::kGroup + row) * kD + thread;
-    float partial[kMaxSplits];
-#pragma unroll
-    for (int s = 0; s < kMaxSplits; ++s) {
-        partial[s] = s < splits ? src[static_cast<std::int64_t>(s) * qsa::kGroup * kD] : 0.0f;
-    }
+    // Read part_ml first so we skip empty splits (avoids loading unwritten/zero part_o tiles).
     if (thread < 32) {
         float2 ml[2];
+        int last_active = -1;
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int s = lane + 32 * k;
             ml[k] = s < splits ? load_vec<float2>(part_ml + ((base + s) * qsa::kGroup + row) * 2)
                                : make_float2(-INFINITY, 0.0f);
+            if (ml[k].y > 0.0f) last_active = s;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            last_active = max(last_active, __shfl_xor_sync(kFullWarpMask, last_active, o));
         }
         float m_max = -INFINITY;
 #pragma unroll
@@ -623,13 +641,28 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
             total += w * ml[k].y;
         }
         total = warp_sum(total);
-        if (lane == 0) inv_total = 1.0f / total;
+        if (lane == 0) {
+            inv_total  = 1.0f / total;
+            active_end = last_active + 1;
+        }
     }
     __syncthreads();
+    const int n_active = active_end;
+    constexpr std::int64_t kSplitStride = static_cast<std::int64_t>(qsa::kGroup) * kD;
     float acc = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kMaxSplits; ++s) {
-        if (s < splits) acc += weight[s] * partial[s];
+    int s     = 0;
+    for (; s + 4 <= n_active; s += 4) {
+        const float p0 = src[s * kSplitStride];
+        const float p1 = src[(s + 1) * kSplitStride];
+        const float p2 = src[(s + 2) * kSplitStride];
+        const float p3 = src[(s + 3) * kSplitStride];
+        acc += weight[s] * p0;
+        acc += weight[s + 1] * p1;
+        acc += weight[s + 2] * p2;
+        acc += weight[s + 3] * p3;
+    }
+    for (; s < n_active; ++s) {
+        acc += weight[s] * src[s * kSplitStride];
     }
     row_values[thread] = acc * inv_total;
     __syncthreads();

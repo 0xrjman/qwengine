@@ -86,6 +86,13 @@ std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tok
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
                    int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream);
 
+// Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one 20-CTA/token launch without
+// materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
+void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                const float* q_norm, const float* k_norm, const int32_t* positions,
+                                int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                cudaStream_t stream);
+
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
 // ---------------------------------------------------------------------------------------------

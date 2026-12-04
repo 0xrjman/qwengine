@@ -133,10 +133,8 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     dense_bf16(ws.mix, qw.idx_qk, k::linear_store_bf16(ws.idx));
                 });
                 us["07_qsa_rope_kv_idxprep_x10"] += timer.measure_us(s, [&] {
-                    k::qsa_qk_norm_rope(ws.qkv, qw.q_norm.data, qw.k_norm.data, io.positions, T, ws.q, ws.k, s);
-                    k::qsa_kv_append(qst.kv, ws.k,
-                                     ws.qkv + dims::kQsaQProjRows + dims::kQsaKvHeads * dims::kQsaHeadDim,
-                                     dims::kQsaQkvRows, io.positions, T, s);
+                    k::qsa_qk_norm_rope_kv_append(qst.kv, ws.qkv, qw.q_norm.data, qw.k_norm.data,
+                                                  io.positions, T, ws.q, ws.k, s);
                     k::indexer_prepare(ws.idx, io.positions, T, qw.idx_q_norm.data, qw.idx_k_norm.data,
                                        qst.ring, qst.block_keys, ws.q_idx, s);
                 });

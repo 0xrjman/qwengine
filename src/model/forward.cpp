@@ -217,10 +217,8 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
-    k::qsa_qk_norm_rope(ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q, ws.k, s);
-    k::qsa_kv_append(st.kv, ws.k,
-                     ws.qkv + dims::kQsaQProjRows + dims::kQsaKvHeads * dims::kQsaHeadDim,
-                     dims::kQsaQkvRows, io.positions, T, s);
+    k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
+                                  ws.k, s);
     if (aux) {
         join_aux(s);
     } else {
@@ -364,10 +362,8 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     const QsaWeights& w = m.attn;
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
-    k::qsa_qk_norm_rope(ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q, ws.k, s);
-    k::qsa_kv_append(st.kv, ws.k,
-                     ws.qkv + dims::kQsaQProjRows + dims::kQsaKvHeads * dims::kQsaHeadDim,
-                     dims::kQsaQkvRows, io.positions, T, s);
+    k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
+                                  ws.k, s);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                        st.block_keys, ws.q_idx, s);
 }
