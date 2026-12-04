@@ -2,34 +2,37 @@
 
 A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
 
-Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + MTP draft layer in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
+Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
 ## Highlights
 
 - **Direct Hugging Face safetensors loading**: ~4.0 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step), keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`, plus `0.42 GiB` for on-GPU-quantized MTP experts), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16`.
-- **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.26 GiB` VRAM; `--dense bf16` validation mode available), plus an auto-built 32,768-row (64 MiB) L2-resident MTP draft head.
+- **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
+- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` and double-buffered `T=1..8` expert deduplication.
+- **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
-- **Full 128K context in 32 GB VRAM**: `22.48 GiB` total VRAM at `--ctx 131072 --prefill-chunk 4096 --kv k8v8 --spec auto`.
-- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with exact speculative acceptance.
+- **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
+- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
 ## Measured Performance (RTX 5090)
 
 Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
 
-| Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` / `mtp` Prefill | `--spec auto` / `mtp` Decode | Spec Acceptance |
-|---|---:|---:|---:|---:|---|
-| `coding-turn1` (512 tok) | 1,684–1,696 tok/s | **395.8 tok/s** | 1,696 tok/s | **765.8 tok/s** (`auto`) | 1.52 MTP a/r |
-| `coding-turn2` (512 tok) | 6,719–6,864 tok/s | **402.4 tok/s** | 6,864 tok/s | **624.8 tok/s** (`auto`) | 1.00 MTP / 0.50 lkp |
-| `pp1024+tg256` | 12,392 tok/s | **402.4 tok/s** | 11,966 tok/s | **661.3 tok/s** (`mtp`) | 1.55 MTP a/r |
-| `pp4096+tg256` | 14,189 tok/s | **381.3 tok/s** | 13,456 tok/s | **655.5 tok/s** (`mtp`) | 1.47 MTP a/r |
-| `pp16384+tg256` | — | — | 14,085 tok/s | **1,453.0 tok/s** (`auto`) | 6.53 lkp a/r |
-| `pp32768+tg256` | 13,264 tok/s | **364.6 tok/s** | 13,126 tok/s | **1,346.0 tok/s** (`auto`) | 6.53 lkp a/r |
+| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` / `dflash` (DFlash2) | DFlash2 Acceptance |
+|---|---:|---:|---:|---|
+| `coding-turn1` (greedy) | 395.8 tok/s | 765.8 tok/s | **1,144.6 tok/s** (`auto`) | 4.57 a/r (`5.57 tok/rd`) |
+| `coding-turn2` (greedy) | 402.4 tok/s | 624.8 tok/s | **694.7 tok/s** (`auto`) | 2.46 a/r (`3.46 tok/rd`) |
+| `coding-turn1` (`--sample`) | 330.2 tok/s | — | **882.2 tok/s** (`dflash`, peak 1,032) | 3.34 a/r (`4.34 tok/rd`) |
+| `coding-turn2` (`--sample`) | 353.6 tok/s | — | **590.9 tok/s** (`dflash`) | 1.96 a/r (`2.96 tok/rd`) |
+| `pp1024+tg256` | 402.4 tok/s | 661.3 tok/s | **1,174.3 tok/s** (`auto`, 11,781 pp) | 5.21 DF / 5.28 lkp |
+| `pp4096+tg256` | 381.3 tok/s | 655.5 tok/s | **1,274.4 tok/s** (`auto`, 13,650 pp) | 5.43 DF / 6.54 lkp |
+| `pp16384+tg256` | — | 1,453.0 tok/s | **1,434.2 tok/s** (`auto`, 13,321 pp) | 6.76 lkp |
+| `pp32768+tg256` | 364.6 tok/s | 1,346.0 tok/s | **1,448.7 tok/s** (`auto`, 13,179 pp) | 7.00 lkp |
 
-- CUDA-graph step latency (`qwengine-profile`): **2,795–2,933 us** (`T=1`), **3,372–3,476 us** (`T=4 verify+MTP`, down from `5,231 us` baseline), **3,795–3,822 us** (`T=5 verify+MTP`).
-- Cold startup time: **4.1–5.1 s** (from page cache / NVMe; supports both fused BF16 and per-expert FP8 block-128 MTP experts)
-- VRAM usage: **20.55–21.41 GiB** at 4K–33K ctx, **~23.4 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on, VRAM-resident `embed_tokens`)
+- CUDA-graph step latency (`qwengine-profile`): **3,080 us** (`T=1`), **3,697 us** (`T=4 verify+DFlash2`), **4,543 us** (`T=8 verify+DFlash2`, down from `5,276 us` initial integration).
+- Cold startup time: **4.1–4.3 s** (including `0.14 s` DFlash2 load from page cache / NVMe).
+- VRAM usage (DFlash2): **21.19–21.45 GiB** at 8K–33K ctx, **23.85 GiB** at 256K ctx (`k8v8`, `prefill-chunk 4096`, VRAM-resident `embed_tokens`).
 
 ## Quick Install (RTX 5090, Linux x86_64)
 
@@ -87,6 +90,7 @@ Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for l
 ```bash
 ./build/apps/qwengine \
   --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
   --prompt "Explain how Gated DeltaNet differs from softmax attention." \
   --reasoning-effort low \
   --max-new 512 \
@@ -100,9 +104,10 @@ Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwe
 ```bash
 ./build/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
   --host 127.0.0.1 \
-  --port 8002 \
-  --ctx 131072
+  --port 8004 \
+  --ctx 262144
 ```
 
 Exposes:
@@ -113,11 +118,11 @@ Exposes:
 ### Benchmark (`qwengine-bench`)
 
 ```bash
-# Two-turn coding chat
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --coding-chat -n 512 -r 3 --spec auto
+# Two-turn coding chat with DFlash2
+./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 --coding-chat -r 3 --spec auto
 
 # Prompt-processing + token-generation sweep
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 -p 1024,4096,32768 -n 256 -r 3 --spec auto
+./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 -p 1024,4096,16384,32768 -n 256 -r 3 --spec auto
 ```
 
 ## Architecture Notes (`Qwen4-35B-A3B`)
@@ -126,7 +131,7 @@ Exposes:
 - 40 decoder layers: 30 Gated DeltaNet layers (`16` QK heads, `32` V heads, `head_dim = 128`, `conv_kernel = 4`) interleaved 3:1 with 10 Qwen Sparse Attention (QSA) layers (`16` Q heads, `2` KV heads, `head_dim = 256`, `rotary_dim = 64`, 4-head block-4 indexer with top-512 blocks)
 - MoE in every layer: 256 NVFP4 routed experts (`top_k = 8`, `inter = 512`, softmax renormalized) + BF16→FP8 shared expert (`inter = 512`) with sigmoid gate
 - PLE n-gram injection at layer 1 (`16` heads = 8 bigram + 8 trigram × `128` FP8-E4M3, single `weight_scale`, dilated depthwise conv `[t-9, t-6, t-3, t]`)
-- 1-layer QSA + MoE MTP head for speculative drafting
+- 1-layer QSA + MoE MTP head (default when `--dflash-dir` is omitted), or optional 5-layer DFlash2 block-diffusion drafter (`block_size = 8`, `sliding_window = 2048`, target taps at `attn_gr` mix of layers `[20, 24, 28, 32, 36]`, rank-256 candidate selector)
 
 ## License
 

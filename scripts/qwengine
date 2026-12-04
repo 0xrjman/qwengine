@@ -38,6 +38,7 @@ Commands
 
 Settings: environment variables, or shell assignments in $CONFIG (the environment wins).
   QWENGINE_MODEL_DIR      model folder (default \$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated)
+  QWENGINE_DFLASH_DIR     optional DFlash2 draft checkpoint folder (replaces MTP when set)
   HOST, PORT              bind address (default 127.0.0.1, 8004)
   QWENGINE_CTX            context length in tokens (default 262144)
   QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default 4096)
@@ -74,7 +75,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(QWENGINE_MODEL_DIR HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
+VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -109,9 +110,13 @@ PORT="${PORT:-$profile_port}"
 QWENGINE_CTX="${QWENGINE_CTX:-$profile_ctx}"
 QWENGINE_PREFILL_CHUNK="${QWENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
 QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-models/$profile_directory}")"
+QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
+if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" ]]; then
+  QWENGINE_DFLASH_DIR="$QWENGINE_MODEL_DIR/dflash2"
+fi
 QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
 QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
-export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
 
 # ---- helpers --------------------------------------------------------------------------------------
 case "$HOST" in
@@ -174,6 +179,9 @@ cmd_serve() {
     --prefill-chunk "$QWENGINE_PREFILL_CHUNK"
     "${profile_flags[@]}"
   )
+  if [[ -n "$QWENGINE_DFLASH_DIR" ]]; then
+    args+=(--dflash-dir "$QWENGINE_DFLASH_DIR")
+  fi
   local extra=()
   if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
     read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
