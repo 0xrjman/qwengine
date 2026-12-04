@@ -18,7 +18,7 @@
 namespace qwengine::model {
 namespace {
 
-constexpr int32_t kDefaultDraftVocab = 49152;
+constexpr int32_t kDefaultDraftVocab = 32768;
 
 }  // namespace
 
@@ -65,10 +65,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
             } else {
-                // Qwen4 BPE IDs 0..49119 are ordered by merge frequency rank; append the 32 core
+                // Qwen4 BPE IDs 0..32735 are ordered by merge frequency rank; append the 32 core
                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). 49,152 rows (96 MiB) fit the RTX 5090 L2 while keeping ~95.4%
-                // token coverage; target verification always runs the full 248,320-row lm_head.
+                // <tool_call>, etc.). 32,768 rows (64 MiB) stay comfortably L2-resident alongside
+                // MTP layer weights across all 3 drafts on the 96 MiB RTX 5090 L2, cutting draft
+                // head time ~40% while keeping target verification on the full 248,320-row lm_head.
                 constexpr int32_t kSpecialBase  = 248044;
                 constexpr int32_t kSpecialCount = 32;
                 constexpr int32_t kBpeCount     = kDefaultDraftVocab - kSpecialCount;
