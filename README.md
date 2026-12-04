@@ -1,0 +1,109 @@
+# qwengine
+
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** (`RadixArk/Qwen4-35B-A3B-NVFP4`) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+
+Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + MTP draft layer in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
+
+## Highlights
+
+- **Direct Hugging Face safetensors loading**: ~6 s cold load from `RadixArk/Qwen4-35B-A3B-NVFP4` (no repack step).
+- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`, plus `0.42 GiB` for on-GPU-quantized MTP experts).
+- **FP8-row dense weights**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.26 GiB` VRAM; `--dense bf16` validation mode available).
+- **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
+- **Full 128K context in 32 GB VRAM**: `22.48 GiB` total VRAM at `--ctx 131072 --prefill-chunk 4096 --kv k8v8 --spec auto`.
+- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with exact speculative acceptance.
+- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
+
+## Measured Performance (RTX 5090, v0 baseline)
+
+Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `RadixArk/Qwen4-35B-A3B-NVFP4`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+
+| Workload | `--spec none` Prefill | `--spec none` Decode | `--spec auto` Prefill | `--spec auto` Decode | Spec Acceptance |
+|---|---:|---:|---:|---:|---|
+| `coding-turn1` (512 tok) | 1,569 tok/s | 331.9 tok/s | 1,364 tok/s | **433.6 tok/s** | 1.48 MTP a/r |
+| `coding-turn2` (512 tok) | 9,028 tok/s | 330.1 tok/s | 7,826 tok/s | **407.0 tok/s** | 1.32 MTP a/r |
+| `pp1024+tg256` | 11,445 tok/s | 316.6 tok/s | 10,006 tok/s | **375.5 tok/s** | 1.21 MTP a/r |
+| `pp4096+tg256` | 12,950 tok/s | 305.9 tok/s | **13,127 tok/s** | **404.9 tok/s** | 1.30 MTP / 2.87 lkp |
+| `pp32768+tg256` | 12,048 tok/s | 283.4 tok/s | 11,832 tok/s | **1,019.5 tok/s** | 6.97 lkp a/r |
+
+- Cold startup time: **~6.0–6.6 s** (from page cache / NVMe)
+- VRAM usage: **20.88–21.35 GiB** at 33K ctx, **22.48 GiB** at 131K ctx (`k8v8`, `prefill-chunk 4096`, MTP on)
+
+## Requirements
+
+- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 24 GB VRAM)
+- >= 32 GB system RAM (64 GB recommended so the 20.5 GB PLE table stays hot in the Linux page cache)
+- Linux, CMake >= 3.28, Ninja, C++20 compiler (GCC/Clang), CUDA Toolkit >= 12.8 (tested with CUDA 13.4)
+
+## Build
+
+```bash
+cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
+cmake --build build -j
+```
+
+To build and run the unit & GPU kernel tests:
+
+```bash
+cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
+cmake --build build -j
+ctest --preset dev --output-on-failure
+```
+
+## Download Checkpoint
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir /path/to/qwen4-nvfp4
+```
+
+## Usage
+
+### CLI (`qwengine`)
+
+```bash
+./build/apps/qwengine \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --prompt "Explain how Gated DeltaNet differs from softmax attention." \
+  --reasoning-effort low \
+  --max-new 512 \
+  --stats
+```
+
+Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwen4 reasoning efforts: `xhigh`, `high` (default), `low`, `off`.
+
+### OpenAI-Compatible Server (`qwengine-serve`)
+
+```bash
+./build/apps/qwengine-serve \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --host 127.0.0.1 \
+  --port 8002 \
+  --ctx 131072
+```
+
+Exposes:
+- `GET /health`
+- `GET /v1/models`
+- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`)
+
+### Benchmark (`qwengine-bench`)
+
+```bash
+# Two-turn coding chat
+./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --coding-chat -n 512 -r 3 --spec auto
+
+# Prompt-processing + token-generation sweep
+./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 -p 1024,4096,32768 -n 256 -r 3 --spec auto
+```
+
+## Architecture Notes (`Qwen4-35B-A3B`)
+
+- `hidden_size = 2048`, `hc_count = 4` gated-residual streams (`stream_hidden = 8192`, `gr_lowrank = 256`), `vocab_size = 248320`
+- 40 decoder layers: 30 Gated DeltaNet layers (`16` QK heads, `32` V heads, `head_dim = 128`, `conv_kernel = 4`) interleaved 3:1 with 10 Qwen Sparse Attention (QSA) layers (`16` Q heads, `2` KV heads, `head_dim = 256`, `rotary_dim = 64`, 4-head block-4 indexer with top-512 blocks)
+- MoE in every layer: 256 NVFP4 routed experts (`top_k = 8`, `inter = 512`, softmax renormalized) + BF16→FP8 shared expert (`inter = 512`) with sigmoid gate
+- PLE n-gram injection at layer 1 (`16` heads = 8 bigram + 8 trigram × `128` FP8-E4M3, single `weight_scale`, dilated depthwise conv `[t-9, t-6, t-3, t]`)
+- 1-layer QSA + MoE MTP head for speculative drafting
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
