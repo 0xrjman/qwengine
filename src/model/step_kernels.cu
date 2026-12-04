@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
 
 #include <stdexcept>
@@ -70,39 +71,41 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
 __global__ void select_mtp_qsa_kernel(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx,
                                       float* inj, const float* x_mtp, const StepOutDev* out,
                                       float* x_ar) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
   constexpr int kXVecs    = dims::kStreamHidden / 4;                              // 2048 float4
   constexpr int kQVecs    = dims::kQsaAttnOut / 8;                                // 512 uint4
   constexpr int kQkvVecs  = dims::kQsaQProjRows / 8;                              // 1024 uint4
   constexpr int kQkvRowV  = dims::kQsaQkvRows / 8;                                // 1152 uint4
   constexpr int kIdxVecs  = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;    // 64 uint4
-  const int32_t A = out->accepted;
+  const int32_t A = kernels::pdl_coherent(out)->accepted;
   const int tid = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
   if (tid < kXVecs) {
     reinterpret_cast<float4*>(x_ar)[tid] =
-        reinterpret_cast<const float4*>(x_mtp)[std::size_t(A) * kXVecs + tid];
+        reinterpret_cast<const float4*>(kernels::pdl_coherent(x_mtp))[std::size_t(A) * kXVecs + tid];
     return;
   }
   if (A == 0) return;
   int off = tid - kXVecs;
   if (off < kQVecs) {
-    auto* v = reinterpret_cast<uint4*>(q);
+    auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q));
     v[off] = v[std::size_t(A) * kQVecs + off];
     return;
   }
   off -= kQVecs;
   if (off < kQkvVecs) {
-    auto* v = reinterpret_cast<uint4*>(qkv);
+    auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(qkv));
     v[off] = v[std::size_t(A) * kQkvRowV + off];
     return;
   }
   off -= kQkvVecs;
   if (off < kIdxVecs) {
-    auto* v = reinterpret_cast<uint4*>(q_idx);
+    auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q_idx));
     v[off] = v[std::size_t(A) * kIdxVecs + off];
     return;
   }
   if (off == kIdxVecs) {
-    auto* v = reinterpret_cast<float4*>(inj);
+    auto* v = reinterpret_cast<float4*>(kernels::pdl_coherent(inj));
     v[0] = v[A];
   }
 }
@@ -181,6 +184,10 @@ __launch_bounds__(256) __global__
                                 StepScratch* __restrict__ scratch,
                                 const kernels::SamplingConfig* __restrict__ config,
                                 int32_t do_mtp_transition) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits = kernels::pdl_coherent(logits);
+  in     = kernels::pdl_coherent(in);
   const unsigned long long best =
       scan_row_argmax_key(logits, vocab, int32_t(blockIdx.x), int32_t(gridDim.x));
   if (threadIdx.x != 0) return;
@@ -213,6 +220,10 @@ __launch_bounds__(256) __global__
                                      kernels::GdnStepControl* __restrict__ gdn_control,
                                      const kernels::SamplingConfig* __restrict__ config,
                                      int32_t do_mtp_transition) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits = kernels::pdl_coherent(logits);
+  in     = kernels::pdl_coherent(in);
   const int32_t col = int32_t(blockIdx.y);
   const float* row = logits + std::size_t(col) * dims::kVocab;
   const unsigned long long best =
@@ -267,7 +278,11 @@ __launch_bounds__(256) __global__
                                      float* __restrict__ dst_hidden, StepOutDev* __restrict__ out,
                                      StepScratch* __restrict__ scratch,
                                      kernels::DraftDistribution* __restrict__ dist, int32_t slot) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits = kernels::pdl_coherent(logits);
   if (src_hidden != nullptr && dst_hidden != nullptr) {
+    src_hidden = kernels::pdl_coherent(src_hidden);
     constexpr int32_t kXVecs = dims::kStreamHidden / 4;
     const int32_t gid = int32_t(blockIdx.x) * int32_t(blockDim.x) + int32_t(threadIdx.x);
     const int32_t gstride = int32_t(gridDim.x) * int32_t(blockDim.x);
@@ -500,7 +515,8 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, cud
 void step_select_mtp_qsa(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx, float* inj,
                          const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s) {
   // 2048 + 512 + 1024 + 64 + 1 = 3649 threads -> 15 CTAs of 256.
-  select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, qkv, q_idx, inj, x_mtp, out, x_ar);
+  CUDA_CHECK(kernels::pdl_launch(select_mtp_qsa_kernel, dim3(15), dim3(256), 0, s, q, qkv, q_idx,
+                                 inj, x_mtp, out, x_ar));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -515,8 +531,8 @@ void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch*
 void step_greedy_decode_1(const float* logits, int32_t vocab, const StepInDev* in, StepOutDev* out,
                           StepScratch* scratch, const kernels::SamplingConfig* config,
                           bool do_mtp_transition, cudaStream_t s) {
-  greedy_decode_1_kernel<<<64, 256, 0, s>>>(logits, vocab, in, out, scratch, config,
-                                            do_mtp_transition ? 1 : 0);
+  CUDA_CHECK(kernels::pdl_launch(greedy_decode_1_kernel, dim3(64), dim3(256), 0, s, logits, vocab,
+                                 in, out, scratch, config, do_mtp_transition ? 1 : 0));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -526,8 +542,9 @@ void step_greedy_verify_accept(const float* logits, int32_t T, int32_t vocab, co
                                const kernels::SamplingConfig* config, bool do_mtp_transition,
                                cudaStream_t s) {
   const dim3 grid(32, static_cast<unsigned int>(T));
-  greedy_verify_accept_kernel<<<grid, 256, 0, s>>>(logits, T, vocab, in, out, scratch, gdn_control,
-                                                   config, do_mtp_transition ? 1 : 0);
+  CUDA_CHECK(kernels::pdl_launch(greedy_verify_accept_kernel, grid, dim3(256), 0, s, logits, T,
+                                 vocab, in, out, scratch, gdn_control, config,
+                                 do_mtp_transition ? 1 : 0));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -536,8 +553,8 @@ void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t
                                StepScratch* scratch, kernels::DraftDistribution* dist,
                                int32_t slot, cudaStream_t s) {
   const int blocks = vocab > 65536 ? 64 : 16;
-  greedy_draft_advance_kernel<<<blocks, 256, 0, s>>>(logits, vocab, id_map, src_hidden, dst_hidden,
-                                                     out, scratch, dist, slot);
+  CUDA_CHECK(kernels::pdl_launch(greedy_draft_advance_kernel, dim3(blocks), dim3(256), 0, s, logits,
+                                 vocab, id_map, src_hidden, dst_hidden, out, scratch, dist, slot));
   CUDA_CHECK(cudaGetLastError());
 }
 

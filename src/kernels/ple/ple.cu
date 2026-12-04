@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_fp8.h>
 
@@ -35,10 +36,12 @@ __device__ __forceinline__ uint2 load_relaxed_sys_u2(const void* p) {
 // One CTA per token: 256 threads x 8 FP8 elements = 2048 BF16 outputs.
 __launch_bounds__(kDequantThreads) __global__
     void ple_dequant_fp8_kernel(const std::uint8_t* rows, float scale, __nv_bfloat16* E) {
+    pdl_trigger();
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const std::uint8_t* src = rows + static_cast<std::int64_t>(t) * kTokenRawBytes + tid * 8;
     const uint2 q           = load_relaxed_sys_u2(src);
+    pdl_wait();
 
     const std::uint32_t words[2] = {q.x, q.y};
     __align__(16) __nv_bfloat16 out[8];
@@ -86,6 +89,11 @@ __launch_bounds__(kMixThreads) __global__
     void ple_gate_kernel(const float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                          PleMixWeights w, __nv_bfloat16* c_record, float* gate_sig) {
     __shared__ float red[kMixThreads / 32];
+    pdl_wait();
+    pdl_trigger();
+    X             = pdl_coherent(X);
+    K             = pdl_coherent(K);
+    V             = pdl_coherent(V);
     const int s   = static_cast<int>(blockIdx.x);
     const int t   = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -161,6 +169,11 @@ __launch_bounds__(kConvThreads) __global__
     void ple_conv_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
                          const __nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                          const float* gate_sig, std::int32_t T) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<std::int64_t>(T) * kChunksPerToken) { return; }
     const int t     = static_cast<int>(idx / kChunksPerToken);
@@ -204,6 +217,10 @@ template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
                                 std::int32_t max_commit) {
+    pdl_wait();
+    pdl_trigger();
+    c_record = pdl_coherent(c_record);
+    if constexpr (kDeviceCount) n_commit = pdl_coherent(n_commit);
     const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (chunk >= kChunksPerToken) { return; }
     int n = kDeviceCount ? *n_commit : n_scalar;
@@ -234,8 +251,8 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
         reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
         throw std::invalid_argument("ple_dequant: rows and E must be 16-byte aligned");
     }
-    ple_dequant_fp8_kernel<<<static_cast<unsigned int>(T), kDequantThreads, 0, stream>>>(
-        rows, weight_scale, E);
+    CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, rows, weight_scale, E));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -256,25 +273,28 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
         throw std::invalid_argument("ple_mix: workspace too small");
     }
     auto* gate_sig = static_cast<float*>(workspace);
-    ple_gate_kernel<<<dim3(dims::kStreams, static_cast<unsigned int>(T)), kMixThreads, 0,
-                      stream>>>(X, K, V, w, c_record, gate_sig);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(T)),
+                          dim3(kMixThreads), 0, stream, X, K, V, w, c_record, gate_sig));
     CUDA_CHECK(cudaGetLastError());
     const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
-    ple_conv_kernel<<<static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads)),
-                      kConvThreads, 0, stream>>>(X, V, w.conv_weight, conv_state, c_record,
-                                                 gate_sig, T);
+    CUDA_CHECK(pdl_launch(ple_conv_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
+                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_state, c_record,
+                          gate_sig, T));
     CUDA_CHECK(cudaGetLastError());
     if (commit_state) {
-        ple_fold_kernel<false><<<div_up(kChunksPerToken, kFoldThreads), kFoldThreads, 0, stream>>>(
-            conv_state, c_record, nullptr, T, T);
+        CUDA_CHECK(pdl_launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),
+                              dim3(kFoldThreads), 0, stream, conv_state, c_record,
+                              static_cast<const std::int32_t*>(nullptr), T, T));
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
               const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream) {
-    ple_fold_kernel<true><<<div_up(kChunksPerToken, kFoldThreads), kFoldThreads, 0, stream>>>(
-        conv_state, c_record, n_commit, 0, max_commit);
+    CUDA_CHECK(pdl_launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
+                          dim3(kFoldThreads), 0, stream, conv_state, c_record, n_commit, 0,
+                          max_commit));
     CUDA_CHECK(cudaGetLastError());
 }
 

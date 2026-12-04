@@ -40,7 +40,7 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
         check(cudaEventCreateWithFlags(&bg_fork_, cudaEventDisableTiming), "bg fork event");
         check(cudaEventCreateWithFlags(&bg_join_, cudaEventDisableTiming), "bg join event");
     }
-    if (ctx_.aux_stream && ctx_.fp8_path != k::Fp8LinearPath::A8) {
+    if (ctx_.aux_stream && !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
         check(cudaEventCreateWithFlags(&aux_fork_, cudaEventDisableTiming), "aux fork event");
         check(cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming), "aux join event");
     }
@@ -99,7 +99,7 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
 
 void Forward::embed(const StepIo& io, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, ws.emb, s);
+    k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, nullptr, s);
 }
 
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
@@ -142,8 +142,16 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     const PleWeights& w = ctx_.weights->ple();
     k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    const cudaStream_t aux = fork_aux(io, s);
+    if (aux) {
+        dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
+    }
     dense(ws.E, io.T, w.key, k::linear_store_bf16(ws.K), s);
-    dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), s);
+    }
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
     k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
@@ -325,26 +333,36 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
-    const int32_t T = io.T;
+    const int32_t T        = io.T;
+    const cudaStream_t aux = fork_aux(io, s);
+    if (aux) {
+        k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, aux);
+        k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, aux);
+        dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), aux);
+    }
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);
     dense(ws.hid_n, T * dims::kStreams, m.fc_hidden, k::linear_store_bf16(ws.h), s);
-    k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X_mtp, ws.emb, s);
-    k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
-    dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, s);
+        k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
+        dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
+    }
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
     const QsaWeights& w    = m.attn;
-    const cudaStream_t aux = fork_aux(io, s);
-    if (aux) {
-        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
+    const cudaStream_t aux2 = fork_aux(io, s);
+    if (aux2) {
+        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux2);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, aux);
+                           st.block_keys, ws.q_idx, aux2);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
-    if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    if (!aux2) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
                                   ws.k, s);
-    if (aux) {
+    if (aux2) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
@@ -372,12 +390,22 @@ void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
     const MtpWeights& m = ctx_.weights->mtp();
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
-    const int32_t T = io.T;
+    const int32_t T        = io.T;
+    const cudaStream_t aux = fork_aux(io, s);
+    if (aux) {
+        k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, aux);
+        k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, aux);
+        dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), aux);
+    }
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);
     dense(ws.hid_n, T * dims::kStreams, m.fc_hidden, k::linear_store_bf16(ws.h), s);
-    k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X_mtp, ws.emb, s);
-    k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
-    dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, s);
+        k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
+        dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
+    }
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
     qsa(m.attn, kMtpCache, -1, ws.X_mtp, io, s);
@@ -394,7 +422,7 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     const int32_t T = io.T;
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);
     dense(ws.hid_n, T * dims::kStreams, m.fc_hidden, k::linear_store_bf16(ws.h), s);
-    k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X_mtp, ws.emb, s);
+    k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, s);
     k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
     dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);

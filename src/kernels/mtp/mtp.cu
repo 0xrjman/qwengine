@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -38,7 +39,9 @@ __launch_bounds__(kNormThreads) __global__
     void rmsnorm_bf16_kernel(const In* x, std::int32_t n_cols, const float* mult,
                              __nv_bfloat16* out) {
     __shared__ float red[kNormThreads / 32];
-    const In* row         = x + static_cast<std::int64_t>(blockIdx.x) * n_cols;
+    pdl_wait();
+    pdl_trigger();
+    const In* row         = pdl_coherent(x) + static_cast<std::int64_t>(blockIdx.x) * n_cols;
     __nv_bfloat16* orow   = out + static_cast<std::int64_t>(blockIdx.x) * n_cols;
     const int chunks      = n_cols / 8;
     float sum             = 0.0f;
@@ -75,14 +78,16 @@ inline constexpr int kMergeChunks  = dims::kStreamHidden / 8; // 1280 per token
 
 __global__ void mtp_merge_streams_kernel(const __nv_bfloat16* h, const __nv_bfloat16* e,
                                          std::int32_t T, float* X) {
+    pdl_wait();
+    pdl_trigger();
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<std::int64_t>(T) * kMergeChunks) { return; }
     const std::int64_t t = idx / kMergeChunks;
     const int ch0        = static_cast<int>(idx - t * kMergeChunks) * 8;
     const int d0         = ch0 % dims::kHidden;
     float hv[8], ev[8];
-    load8(h + t * dims::kStreamHidden + ch0, hv);
-    load8(e + t * dims::kHidden + d0, ev);
+    load8(pdl_coherent(h) + t * dims::kStreamHidden + ch0, hv);
+    load8(pdl_coherent(e) + t * dims::kHidden + d0, ev);
     float o[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) { o[i] = __bfloat162float(__float2bfloat16_rn(hv[i] + ev[i])); }
@@ -103,8 +108,8 @@ void rmsnorm_launch(const In* x, std::int32_t T, std::int32_t n_cols, const floa
         reinterpret_cast<std::uintptr_t>(mult) % 16 != 0) {
         throw std::invalid_argument("rmsnorm_bf16: x, mult and out must be 16-byte aligned");
     }
-    rmsnorm_bf16_kernel<In><<<static_cast<unsigned int>(T), kNormThreads, 0, stream>>>(
-        x, n_cols, mult, out);
+    CUDA_CHECK(pdl_launch(rmsnorm_bf16_kernel<In>, dim3(static_cast<unsigned int>(T)),
+                          dim3(kNormThreads), 0, stream, x, n_cols, mult, out));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -124,8 +129,9 @@ void mtp_merge_streams(const __nv_bfloat16* h, const __nv_bfloat16* e, std::int3
                        float* X_mtp, cudaStream_t stream) {
     if (T == 0) { return; }
     const std::int64_t items = static_cast<std::int64_t>(T) * kMergeChunks;
-    mtp_merge_streams_kernel<<<static_cast<unsigned int>(div_up<std::int64_t>(items, kMergeThreads)),
-                               kMergeThreads, 0, stream>>>(h, e, T, X_mtp);
+    CUDA_CHECK(pdl_launch(mtp_merge_streams_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kMergeThreads))),
+                          dim3(kMergeThreads), 0, stream, h, e, T, X_mtp));
     CUDA_CHECK(cudaGetLastError());
 }
 
