@@ -305,6 +305,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         g = std::make_unique<DecodeGraphExecutable>();
         g->instantiate(def);
         g->upload(s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();
     // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.

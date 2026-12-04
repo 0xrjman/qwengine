@@ -126,17 +126,41 @@ PleStore::~PleStore() {
 void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                              std::uint8_t* staging) {
     if (T <= 0) return;
-    std::vector<std::uint64_t> ids(static_cast<std::size_t>(T) * kNgramHeads);
-    ngram_row_ids(params_, tokens, T, history, ids.data());
+    constexpr int kStackMaxT = 16;
+    std::uint64_t stack_ids[kStackMaxT * kNgramHeads];
+    const std::uint8_t* stack_ptrs[kStackMaxT * kNgramHeads];
+    std::vector<std::uint64_t> heap_ids;
+    std::uint64_t* ids = stack_ids;
+    const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    if (T > kStackMaxT) {
+        heap_ids.resize(n);
+        ids = heap_ids.data();
+    }
+    ngram_row_ids(params_, tokens, T, history, ids);
     const std::uint64_t sr = params_.shard_rows;
-    const std::size_t n = ids.size();
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::uint64_t row = ids[i];
-        const std::uint64_t shard = row / sr;
-        const std::uint64_t local = row - shard * sr;
-        std::memcpy(staging + i * kNgramRowBytes,
-                    shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes,
-                    kNgramRowBytes);
+    if (T <= kStackMaxT) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t row = ids[i];
+            const std::uint64_t shard = row / sr;
+            const std::uint64_t local = row - shard * sr;
+            const std::uint8_t* src =
+                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+            stack_ptrs[i] = src;
+            __builtin_prefetch(src, 0, 0);
+            __builtin_prefetch(src + 64, 0, 0);
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t row = ids[i];
+            const std::uint64_t shard = row / sr;
+            const std::uint64_t local = row - shard * sr;
+            std::memcpy(staging + i * kNgramRowBytes,
+                        shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes,
+                        kNgramRowBytes);
+        }
     }
     lookups_ += n;
 }

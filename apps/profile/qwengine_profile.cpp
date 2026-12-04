@@ -301,19 +301,25 @@ int main(int argc, char** argv) {
                   << (40.0 / sum_t1) << " tok/s)\n";
 
         if (opt.mtp) {
-            std::array<int32_t, 3> d = {100, 100, 100};
-            for (int i = 0; i < 5; ++i) {
-                auto r = runner.step(anchor, d, false);
-                anchor = r.licensed[r.count - 1];
-            }
-            double sum_t4 = 0.0;
-            for (int i = 0; i < 40; ++i) {
-                auto r = runner.step(anchor, d, false);
-                sum_t4 += r.seconds;
-                anchor = r.licensed[r.count - 1];
-            }
-            std::cout << "CUDA-graph T=4 verify+MTP: " << (sum_t4 / 40.0 * 1e6) << " us/step ("
-                      << (40.0 / sum_t4) << " steps/s)\n";
+            auto measure_width = [&](int drafts) {
+                std::vector<int32_t> d(std::size_t(drafts), 100);
+                for (int i = 0; i < 8; ++i) {
+                    auto r = runner.step(anchor, d, false);
+                    anchor = r.licensed[r.count - 1];
+                }
+                double sum = 0.0;
+                for (int i = 0; i < 40; ++i) {
+                    auto r = runner.step(anchor, d, false);
+                    sum += r.seconds;
+                    anchor = r.licensed[r.count - 1];
+                }
+                std::cout << "CUDA-graph T=" << (drafts + 1) << " verify+MTP: "
+                          << (sum / 40.0 * 1e6) << " us/step (" << (40.0 / sum) << " steps/s)\n";
+            };
+            measure_width(1);
+            measure_width(2);
+            measure_width(3);
+            measure_width(4);
         }
 
         // 2. Stage-by-stage breakdown
