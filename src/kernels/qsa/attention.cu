@@ -522,10 +522,9 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
                 // scale u, so the FP16 halves stay in [0, 1]; rescale O from the old unit to u.
                 float u = warp_max(svscale[lane]);
                 if (u == 0.0f) u = u_run;  // all-zero V rows: every scaled probability is 0
-                const float inv_u = 1.0f / u;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
-                alpha_out = alpha * (u_run * inv_u);
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] / u;
+                alpha_out = alpha * (u_run / u);
                 u_run     = u;
             }
             const unsigned hi[2] = {E::pack(p[0], p[1]), E::pack(p[2], p[3])};
