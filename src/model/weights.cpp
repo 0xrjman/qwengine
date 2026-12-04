@@ -508,63 +508,162 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
     }
 
-    // 4. Quantize MTP's 256 BF16 experts to NVFP4 on GPU (chunked in 32-expert batches).
+    // 4. Quantize MTP's 256 experts to NVFP4 on GPU (supports both fused BF16 gate_up_proj/down_proj
+    // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints).
     if (has_mtp) {
         auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) +
                       std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
-        constexpr int kBatch = 32;
-        {
-            const auto ref = model.at("mtp.layers.0.mlp.experts.gate_up_proj");
-            const std::uint64_t exp_bytes = std::uint64_t(2 * kExpertInter) * kHidden * sizeof(__nv_bfloat16);
-            if (ref->dtype != "BF16" || ref->bytes != std::uint64_t(kExperts) * exp_bytes) {
-                throw std::runtime_error("weights: mtp gate_up_proj shape/dtype mismatch");
+        if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {
+            constexpr int kBatch = 32;
+            {
+                const auto ref = model.at("mtp.layers.0.mlp.experts.gate_up_proj");
+                const std::uint64_t exp_bytes =
+                    std::uint64_t(2 * kExpertInter) * kHidden * sizeof(__nv_bfloat16);
+                if (ref->dtype != "BF16" || ref->bytes != std::uint64_t(kExperts) * exp_bytes) {
+                    throw std::runtime_error("weights: mtp gate_up_proj shape/dtype mismatch");
+                }
+                for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
+                    const int cnt = std::min(kBatch, kExperts - e0);
+                    const std::uint64_t nb = std::uint64_t(cnt) * exp_bytes;
+                    ref.file->read_range(ref->offset + std::uint64_t(e0) * exp_bytes, nb,
+                                         h_stage.data());
+                    CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb,
+                                               cudaMemcpyHostToDevice, stream));
+                    kernels::quantize_bf16_to_nvfp4_experts(
+                        static_cast<const __nv_bfloat16*>(d_stage.p), cnt, 2 * kExpertInter,
+                        kHidden, /*interleave_gate_up=*/true,
+                        d_mtp + ExpertLayerBytes::kOffW13Codes +
+                            std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 2),
+                        d_mtp + ExpertLayerBytes::kOffW13Scales +
+                            std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 16),
+                        reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13GateF) + e0,
+                        stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    bytes_read += nb;
+                    h2d_bytes += nb;
+                }
+                // Same tensor factor for gate and up since gate_up_proj was quantized as one tensor.
+                CUDA_CHECK(cudaMemcpyAsync(d_mtp + ExpertLayerBytes::kOffW13UpF,
+                                           d_mtp + ExpertLayerBytes::kOffW13GateF,
+                                           std::size_t(kExperts) * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
             }
-            for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
-                const int cnt = std::min(kBatch, kExperts - e0);
-                const std::uint64_t nb = std::uint64_t(cnt) * exp_bytes;
-                ref.file->read_range(ref->offset + std::uint64_t(e0) * exp_bytes, nb, h_stage.data());
-                CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
-                kernels::quantize_bf16_to_nvfp4_experts(
-                    static_cast<const __nv_bfloat16*>(d_stage.p), cnt, 2 * kExpertInter, kHidden,
-                    /*interleave_gate_up=*/true,
-                    d_mtp + ExpertLayerBytes::kOffW13Codes +
-                        std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 2),
-                    d_mtp + ExpertLayerBytes::kOffW13Scales +
-                        std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 16),
-                    reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13GateF) + e0, stream);
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                bytes_read += nb;
-                h2d_bytes += nb;
+            {
+                const auto ref = model.at("mtp.layers.0.mlp.experts.down_proj");
+                const std::uint64_t exp_bytes =
+                    std::uint64_t(kHidden) * kExpertInter * sizeof(__nv_bfloat16);
+                if (ref->dtype != "BF16" || ref->bytes != std::uint64_t(kExperts) * exp_bytes) {
+                    throw std::runtime_error("weights: mtp down_proj shape/dtype mismatch");
+                }
+                for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
+                    const int cnt = std::min(kBatch, kExperts - e0);
+                    const std::uint64_t nb = std::uint64_t(cnt) * exp_bytes;
+                    ref.file->read_range(ref->offset + std::uint64_t(e0) * exp_bytes, nb,
+                                         h_stage.data());
+                    CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb,
+                                               cudaMemcpyHostToDevice, stream));
+                    kernels::quantize_bf16_to_nvfp4_experts(
+                        static_cast<const __nv_bfloat16*>(d_stage.p), cnt, kHidden, kExpertInter,
+                        /*interleave_gate_up=*/false,
+                        d_mtp + ExpertLayerBytes::kOffW2Codes +
+                            std::uint64_t(e0) * kHidden * (kExpertInter / 2),
+                        d_mtp + ExpertLayerBytes::kOffW2Scales +
+                            std::uint64_t(e0) * kHidden * (kExpertInter / 16),
+                        reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW2F) + e0, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    bytes_read += nb;
+                    h2d_bytes += nb;
+                }
             }
-            // Same tensor factor for gate and up since gate_up_proj was quantized as one tensor.
-            CUDA_CHECK(cudaMemcpyAsync(d_mtp + ExpertLayerBytes::kOffW13UpF,
-                                       d_mtp + ExpertLayerBytes::kOffW13GateF,
-                                       std::size_t(kExperts) * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
-        {
-            const auto ref = model.at("mtp.layers.0.mlp.experts.down_proj");
-            const std::uint64_t exp_bytes = std::uint64_t(kHidden) * kExpertInter * sizeof(__nv_bfloat16);
-            if (ref->dtype != "BF16" || ref->bytes != std::uint64_t(kExperts) * exp_bytes) {
-                throw std::runtime_error("weights: mtp down_proj shape/dtype mismatch");
-            }
-            for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
-                const int cnt = std::min(kBatch, kExperts - e0);
-                const std::uint64_t nb = std::uint64_t(cnt) * exp_bytes;
-                ref.file->read_range(ref->offset + std::uint64_t(e0) * exp_bytes, nb, h_stage.data());
-                CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
-                kernels::quantize_bf16_to_nvfp4_experts(
-                    static_cast<const __nv_bfloat16*>(d_stage.p), cnt, kHidden, kExpertInter,
-                    /*interleave_gate_up=*/false,
-                    d_mtp + ExpertLayerBytes::kOffW2Codes +
-                        std::uint64_t(e0) * kHidden * (kExpertInter / 2),
-                    d_mtp + ExpertLayerBytes::kOffW2Scales +
-                        std::uint64_t(e0) * kHidden * (kExpertInter / 16),
-                    reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW2F) + e0, stream);
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                bytes_read += nb;
-                h2d_bytes += nb;
-            }
+        } else if (model.contains("mtp.layers.0.mlp.experts.0.gate_proj.weight")) {
+            const int nthreads = std::clamp(options.read_threads, 1, 16);
+            auto quant_mtp_fp8 = [&](const char* proj, std::int32_t n, std::int32_t k,
+                                     std::int32_t dst_stride, std::int32_t dst_off,
+                                     std::uint8_t* dst_codes, std::uint8_t* dst_scales,
+                                     float* dst_factors) {
+                constexpr int kBatch              = 64;
+                const std::uint64_t code_exp      = std::uint64_t(n) * std::uint64_t(k);
+                const std::uint64_t scale_elems   = std::uint64_t(n / 128) * std::uint64_t(k / 128);
+                const std::uint64_t scale_exp     = scale_elems * sizeof(float);
+                const std::uint64_t dst_n         = std::uint64_t(n) * std::uint64_t(dst_stride);
+                const std::uint64_t dst_code_exp  = dst_n * std::uint64_t(k / 2);
+                const std::uint64_t dst_scale_exp = dst_n * std::uint64_t(k / 16);
+                auto* h_base                      = static_cast<std::uint8_t*>(h_stage.data());
+                auto* d_base_stg                  = static_cast<std::uint8_t*>(d_stage.p);
+
+                for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
+                    const int cnt                 = std::min(kBatch, kExperts - e0);
+                    const std::uint64_t codes_nb  = std::uint64_t(cnt) * code_exp;
+                    const std::uint64_t scale_off = align_up_u64(codes_nb);
+                    const std::uint64_t total_nb  = scale_off + std::uint64_t(cnt) * scale_exp;
+
+                    std::atomic<int> next_i{0};
+                    std::atomic<std::uint64_t> batch_read{0};
+                    std::exception_ptr err;
+                    std::mutex err_mu;
+                    auto worker = [&] {
+                        std::uint64_t local_bytes = 0;
+                        try {
+                            while (true) {
+                                const int i = next_i.fetch_add(1, std::memory_order_relaxed);
+                                if (i >= cnt) break;
+                                const std::string pfx = "mtp.layers.0.mlp.experts." +
+                                                        std::to_string(e0 + i) + "." + proj + ".";
+                                const auto wref = model.at(pfx + "weight");
+                                if (wref->dtype != "F8_E4M3" || wref->bytes != code_exp) {
+                                    throw std::runtime_error("weights: unexpected MTP FP8 tensor " +
+                                                             pfx + "weight");
+                                }
+                                wref.file->read(*wref.tensor, h_base + std::uint64_t(i) * code_exp);
+                                local_bytes += wref->bytes;
+
+                                const auto sref = model.at(pfx + "weight_scale_inv");
+                                if (sref->dtype != "F32" || sref->bytes != scale_exp) {
+                                    throw std::runtime_error("weights: unexpected MTP FP8 scale " +
+                                                             pfx + "weight_scale_inv");
+                                }
+                                sref.file->read(*sref.tensor,
+                                                h_base + scale_off + std::uint64_t(i) * scale_exp);
+                                local_bytes += sref->bytes;
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!err) err = std::current_exception();
+                        }
+                        batch_read.fetch_add(local_bytes, std::memory_order_relaxed);
+                    };
+                    std::vector<std::thread> pool;
+                    pool.reserve(std::size_t(nthreads));
+                    for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+                    for (auto& th : pool) th.join();
+                    if (err) std::rethrow_exception(err);
+
+                    CUDA_CHECK(cudaMemcpyAsync(d_base_stg, h_base, total_nb, cudaMemcpyHostToDevice,
+                                               stream));
+                    kernels::quantize_fp8_block128_to_nvfp4_experts(
+                        d_base_stg, reinterpret_cast<const float*>(d_base_stg + scale_off), cnt, n,
+                        k, dst_stride, dst_off, dst_codes + std::uint64_t(e0) * dst_code_exp,
+                        dst_scales + std::uint64_t(e0) * dst_scale_exp, dst_factors + e0, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    bytes_read += batch_read.load();
+                    h2d_bytes += total_nb;
+                }
+            };
+            quant_mtp_fp8("gate_proj", kExpertInter, kHidden, 2, 0,
+                          d_mtp + ExpertLayerBytes::kOffW13Codes,
+                          d_mtp + ExpertLayerBytes::kOffW13Scales,
+                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13GateF));
+            quant_mtp_fp8("up_proj", kExpertInter, kHidden, 2, 1,
+                          d_mtp + ExpertLayerBytes::kOffW13Codes,
+                          d_mtp + ExpertLayerBytes::kOffW13Scales,
+                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13UpF));
+            quant_mtp_fp8("down_proj", kHidden, kExpertInter, 1, 0,
+                          d_mtp + ExpertLayerBytes::kOffW2Codes,
+                          d_mtp + ExpertLayerBytes::kOffW2Scales,
+                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW2F));
+        } else {
+            throw std::runtime_error(
+                "weights: unsupported MTP expert layout (expected fused BF16 or per-expert FP8)");
         }
         w.mtp_.experts = bind_experts(d_mtp);
     }

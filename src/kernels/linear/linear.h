@@ -179,4 +179,16 @@ void quantize_bf16_to_nvfp4_experts(const __nv_bfloat16* src, std::int32_t exper
                                     std::int32_t k, bool interleave_gate_up, std::uint8_t* codes,
                                     std::uint8_t* scales, float* factors, cudaStream_t stream);
 
+// Quantize `experts` FP8-E4M3 block-128 matrices [experts][n][k] with per-128x128 F32
+// weight_scale_inv [experts][n/128][k/128] into NVFP4 codes/scales + per-expert F32 factor.
+// When dst_row_stride == 2, row r maps to dst_row = 2 * r + dst_row_offset (interleaving
+// separate gate_proj / up_proj into w13 [experts][2*n][k]).
+void quantize_fp8_block128_to_nvfp4_experts(const std::uint8_t* src_codes,
+                                            const float* src_scale_inv, std::int32_t experts,
+                                            std::int32_t n, std::int32_t k,
+                                            std::int32_t dst_row_stride,
+                                            std::int32_t dst_row_offset, std::uint8_t* codes,
+                                            std::uint8_t* scales, float* factors,
+                                            cudaStream_t stream);
+
 }  // namespace qwengine::kernels

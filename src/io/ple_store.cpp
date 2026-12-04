@@ -61,10 +61,17 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
     {
         const std::string ws_name = std::string(kPrefix) + "ngram_embedding.weight_scale";
         const auto ref = model.at(ws_name);
-        if (ref->dtype != "F32" || ref->bytes != sizeof(float)) {
-            throw std::runtime_error("PleStore: unexpected weight_scale dtype/size");
+        if (ref->dtype == "F32" && ref->bytes == sizeof(float)) {
+            ref.file->read(*ref.tensor, &params_.weight_scale);
+        } else if (ref->dtype == "BF16" && ref->bytes == sizeof(std::uint16_t)) {
+            std::uint16_t bits = 0;
+            ref.file->read(*ref.tensor, &bits);
+            const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16;
+            std::memcpy(&params_.weight_scale, &u, sizeof(float));
+        } else {
+            throw std::runtime_error("PleStore: unexpected weight_scale dtype/size (" + ref->dtype +
+                                     ")");
         }
-        ref.file->read(*ref.tensor, &params_.weight_scale);
     }
 
     // mmap every unique safetensors shard that holds ngram_embedding.shard_0..127.

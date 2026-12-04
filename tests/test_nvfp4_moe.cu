@@ -370,6 +370,75 @@ void test_quantizers() {
     const double fp4_rel = std::sqrt(err_sq / ref_sq);
     std::cout << "  quantize_bf16_to_nvfp4_experts rel_rmse=" << fp4_rel << "\n";
     require(fp4_rel < 0.16, "NVFP4 expert quantization error too large");
+
+    // 3. FP8 block-128 expert quantizer (separate gate + up interleaved into w13) round-trip.
+    constexpr int GN = kI, GK = kH;
+    const int sr = GN / 128, sc_cols = GK / 128;
+    std::vector<uint8_t> h_g8(std::size_t(E) * GN * GK), h_u8(std::size_t(E) * GN * GK);
+    std::vector<float> h_gs(std::size_t(E) * sr * sc_cols), h_us(std::size_t(E) * sr * sc_cols);
+    std::uniform_real_distribution<float> scdist(0.002f, 0.02f);
+    for (auto& s : h_gs) s = scdist(rng);
+    for (auto& s : h_us) s = scdist(rng);
+    for (std::size_t i = 0; i < h_g8.size(); ++i) {
+        h_g8[i] = __nv_fp8_e4m3(ndist(rng) * 80.0f).__x;
+        h_u8[i] = __nv_fp8_e4m3(ndist(rng) * 80.0f).__x;
+    }
+    DeviceBuffer d_g8(h_g8.size()), d_u8(h_u8.size());
+    DeviceBuffer d_gs(h_gs.size() * sizeof(float)), d_us(h_us.size() * sizeof(float));
+    DeviceBuffer d_gfac2(E * sizeof(float)), d_ufac2(E * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(d_g8.p, h_g8.data(), h_g8.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_u8.p, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gs.p, h_gs.data(), d_gs.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_us.p, h_us.data(), d_us.bytes, cudaMemcpyHostToDevice));
+    quantize_fp8_block128_to_nvfp4_experts(static_cast<const uint8_t*>(d_g8.p),
+                                           static_cast<const float*>(d_gs.p), E, GN, GK, 2, 0,
+                                           static_cast<uint8_t*>(d_ecodes.p),
+                                           static_cast<uint8_t*>(d_escales.p),
+                                           static_cast<float*>(d_gfac2.p), nullptr);
+    quantize_fp8_block128_to_nvfp4_experts(static_cast<const uint8_t*>(d_u8.p),
+                                           static_cast<const float*>(d_us.p), E, GN, GK, 2, 1,
+                                           static_cast<uint8_t*>(d_ecodes.p),
+                                           static_cast<uint8_t*>(d_escales.p),
+                                           static_cast<float*>(d_ufac2.p), nullptr);
+    std::vector<float> h_gf2(E), h_uf2(E);
+    CUDA_CHECK(cudaMemcpy(h_ecodes.data(), d_ecodes.p, h_ecodes.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_escales.data(), d_escales.p, h_escales.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_gf2.data(), d_gfac2.p, E * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_uf2.data(), d_ufac2.p, E * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    err_sq = 0.0;
+    ref_sq = 0.0;
+    for (int e = 0; e < E; ++e) {
+        for (int row = 0; row < EN; ++row) {
+            const bool is_up  = (row & 1) != 0;
+            const int src_row = row >> 1;
+            const double fac  = double(is_up ? h_uf2[e] : h_gf2[e]);
+            const auto& src8  = is_up ? h_u8 : h_g8;
+            const auto& srcs  = is_up ? h_us : h_gs;
+            for (int blk = 0; blk < GK / 16; ++blk) {
+                const double sc =
+                    e4m3_decode(h_escales[(std::size_t(e) * EN + row) * (GK / 16) + blk]) * fac;
+                const double bs =
+                    double(srcs[(std::size_t(e) * sr + (src_row >> 7)) * sc_cols + (blk >> 3)]);
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t b =
+                        h_ecodes[(std::size_t(e) * EN + row) * (GK / 2) + blk * 8 + j];
+                    const std::size_t off =
+                        (std::size_t(e) * GN + src_row) * GK + blk * 16 + 2 * j;
+                    const double r0 = e4m3_decode(src8[off]) * bs;
+                    const double r1 = e4m3_decode(src8[off + 1]) * bs;
+                    const double g0 = e2m1_decode(b & 0xF) * sc;
+                    const double g1 = e2m1_decode(b >> 4) * sc;
+                    err_sq += (g0 - r0) * (g0 - r0) + (g1 - r1) * (g1 - r1);
+                    ref_sq += r0 * r0 + r1 * r1;
+                }
+            }
+        }
+    }
+    const double fp8_fp4_rel = std::sqrt(err_sq / ref_sq);
+    std::cout << "  quantize_fp8_block128_to_nvfp4_experts rel_rmse=" << fp8_fp4_rel << "\n";
+    require(fp8_fp4_rel < 0.16, "FP8->NVFP4 expert quantization error too large");
 }
 
 }  // namespace
