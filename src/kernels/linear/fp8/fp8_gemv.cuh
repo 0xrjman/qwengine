@@ -222,9 +222,22 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         load_phase(slice_phase, early[slice_phase], true);
     }
     pdl_wait();
+    constexpr bool kParallelStreamMix =
+        !PairRows && Schedule::kKSplit == 1 && output_row_group<Output>() == 4 &&
+        Schedule::kRowsPerWarp == 4 &&
+        requires(const Output& o, std::int32_t r, std::int32_t t, int s, float v) {
+            { o.load_stream_xn(r, t, s) } -> std::same_as<float>;
+            o.store_mix(r, t, v);
+        };
     // Epilogue inputs (GrMix Xn) are fetched now so their latency hides behind the weight stream.
-    const auto preloaded =
-        lane_preload<PairRows, Schedule::kRowsPerWarp>(output, row_policy, row_begin, 0, lane);
+    const auto preloaded = [&]() {
+        if constexpr (kParallelStreamMix) {
+            return nullptr;
+        } else {
+            return lane_preload<PairRows, Schedule::kRowsPerWarp>(output, row_policy, row_begin, 0,
+                                                                  lane);
+        }
+    }();
 
 #pragma unroll
     for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
@@ -242,6 +255,41 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     }
 
     // Butterfly reduction: every lane holds every row total; lane u finishes stored unit u.
+    if constexpr (kParallelStreamMix) {
+        float raw[4];
+#pragma unroll
+        for (int local_row = 0; local_row < 4; ++local_row) {
+            float total = 0.0F;
+#pragma unroll
+            for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                total += accumulators[local_row][chain];
+            }
+            raw[local_row] = total;
+        }
+        const float sum4    = warp_sum4(raw[0], raw[1], raw[2], raw[3], lane);
+        const int s         = lane >> 3;
+        const int group_row = row_policy.weight_row(row_begin, 0);
+        float sig           = 0.0F;
+        float xval          = 0.0F;
+        if ((lane & 7) == 0) {
+            xval = output.load_stream_xn(group_row, 0, s);
+            sig  = sigmoid(sum4 * Fp8RowScale{row_scales}(row_policy.weight_row(row_begin, s)));
+        }
+        const float sig1 = __shfl_down_sync(kFullWarpMask, sig, 8);
+        const float x1   = __shfl_down_sync(kFullWarpMask, xval, 8);
+        const float sig2 = __shfl_down_sync(kFullWarpMask, sig, 16);
+        const float x2   = __shfl_down_sync(kFullWarpMask, xval, 16);
+        const float sig3 = __shfl_down_sync(kFullWarpMask, sig, 24);
+        const float x3   = __shfl_down_sync(kFullWarpMask, xval, 24);
+        if (lane == 0) {
+            float sum = sig * xval;
+            sum       = fmaf(sig1, x1, sum);
+            sum       = fmaf(sig2, x2, sum);
+            sum       = fmaf(sig3, x3, sum);
+            output.store_mix(group_row, 0, sum);
+        }
+        return;
+    }
     float totals[Schedule::kRowsPerWarp];
     if constexpr (Schedule::kRowsPerWarp == 4) {
         float raw[4];

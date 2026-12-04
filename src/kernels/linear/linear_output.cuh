@@ -194,13 +194,24 @@ struct OutGrMix {
         return make_float4(__bfloat162float(xt[0]), __bfloat162float(xt[dims]),
                            __bfloat162float(xt[2 * dims]), __bfloat162float(xt[3 * dims]));
     }
+    __device__ __forceinline__ float load_stream_xn(std::int32_t group_row, std::int32_t token,
+                                                    int stream_idx) const {
+        const __nv_bfloat16* xt = pdl_coherent(xn) + static_cast<std::int64_t>(token) * 4 * dims +
+                                  static_cast<std::int64_t>(stream_idx) * dims + (group_row >> 2);
+        return __bfloat162float(*xt);
+    }
+    __device__ __forceinline__ void store_mix(std::int32_t group_row, std::int32_t token,
+                                              float sum) const {
+        data[static_cast<std::int64_t>(token) * dims + (group_row >> 2)] =
+            __float2bfloat16_rn(0.25f * sum);
+    }
     __device__ __forceinline__ void store_group4(std::int32_t row, std::int32_t token, float4 v,
                                                  float4 x) const {
         float sum = sigmoid(v.x) * x.x;
         sum       = fmaf(sigmoid(v.y), x.y, sum);
         sum       = fmaf(sigmoid(v.z), x.z, sum);
         sum       = fmaf(sigmoid(v.w), x.w, sum);
-        data[static_cast<std::int64_t>(token) * dims + (row >> 2)] = __float2bfloat16_rn(0.25f * sum);
+        store_mix(row, token, sum);
     }
     __device__ __forceinline__ void store_group4(std::int32_t row, std::int32_t token,
                                                  float4 v) const {

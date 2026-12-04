@@ -6,15 +6,15 @@ namespace qwengine::kernels::detail {
 namespace {
 using Geometry       = Fp8Geometry<8192, 256>;
 constexpr auto kKind = LinearEpilogue::GrMix;
-// K = 256 = 1 single phase of 256 (8 values per lane); 8 warps/CTA = 32 rows/CTA -> 256 CTAs
-// (eliminates the 2-CTA wave-4 tail of 512 CTAs on 170-SM RTX 5090).
-using Gemv = Fp8GemvSchedule<8, 4, 8, 1, Fp8CodeCache::Default, 1, 2>;
-using C2   = Fp8SimtSchedule<8, 4, 8, 2, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
-using C4   = Fp8SimtSchedule<8, 4, 8, 4, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
-using C8   = Fp8SimtSchedule<8, 8, 8, 8, 1, Fp8SimtActivationAccess::SharedPhase,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
+// K = 256 = 1 single phase of 256 (8 values per lane); 2 warps/CTA = 8 rows/CTA -> 1024 CTAs
+// (6.02 CTAs/SM on 170-SM RTX 5090, eliminating the 2x SM load imbalance of 256 CTAs).
+using Gemv = Fp8GemvSchedule<2, 4, 8, 1, Fp8CodeCache::Default, 1, 8>;
+using C2   = Fp8SimtSchedule<2, 4, 8, 2, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 8>;
+using C4   = Fp8SimtSchedule<2, 4, 8, 4, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 8>;
+using C8   = Fp8SimtSchedule<2, 4, 8, 8, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4>;
 using C16  = Fp8SimtSchedule<8, 8, 8, 16, 1, Fp8SimtActivationAccess::SharedPhase,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
 

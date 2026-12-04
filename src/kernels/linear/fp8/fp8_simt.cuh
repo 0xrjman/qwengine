@@ -54,6 +54,14 @@ struct Fp8SimtSharedStorage {
     alignas(16) __nv_bfloat16 activation[kActivationElements];
 };
 
+template <class Output>
+constexpr bool output_has_stream_mix() {
+    return requires(const Output& o, std::int32_t r, std::int32_t t, int s, float v) {
+        { o.load_stream_xn(r, t, s) } -> std::same_as<float>;
+        o.store_mix(r, t, v);
+    };
+}
+
 template <bool PairRows, int Rows, int Tile, int KSplit, class Output, class RowPolicy>
 __device__ __forceinline__ auto simt_lane_preload(const Output& output, const RowPolicy& row_policy,
                                                   int row_begin, int token0, int live_tokens,
@@ -61,8 +69,11 @@ __device__ __forceinline__ auto simt_lane_preload(const Output& output, const Ro
     constexpr int kGroup         = output_row_group<Output>();
     constexpr int kUnitsPerToken = Rows / kGroup;
     constexpr int kTotalUnits    = Tile * kUnitsPerToken;
-    if constexpr (!PairRows && requires { typename Output::Preload; } &&
-                  kTotalUnits <= kWarpSize) {
+    if constexpr (!PairRows && KSplit == 1 && kGroup == 4 && Rows == 4 && Tile <= 8 &&
+                  output_has_stream_mix<Output>()) {
+        return nullptr;
+    } else if constexpr (!PairRows && requires { typename Output::Preload; } &&
+                         kTotalUnits <= kWarpSize) {
         typename Output::Preload value{};
         if constexpr (KSplit == 1 && kGroup == 1 && Rows == 4 && Tile <= 8) {
             const int local_row   = lane >> 3;
@@ -372,6 +383,44 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 }
                 finish_token<PairRows>(output, row_policy, scale, row_begin, token, row_totals);
             }
+        }
+    } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 8 &&
+                         output_has_stream_mix<Output>()) {
+        // Fast path for OutGrMix C2/C4/C8 (n8192_k256): lane (s * 8 + t) already owns stream s
+        // for token t after warp_sum4. All 4 streams evaluate sigmoid + load 1 Xn in parallel,
+        // then gather via shfl_down to preserve the exact bit-identical 4-term FMA order.
+        float qsum[kTile];
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            qsum[q] = warp_sum4(raw[4 * q], raw[4 * q + 1], raw[4 * q + 2], raw[4 * q + 3], lane);
+        }
+        const int s           = lane >> 3;
+        const int local_token = lane & 7;
+        float val             = 0.0F;
+#pragma unroll
+        for (int q = 0; q < kTile; ++q) {
+            if (local_token == q) val = qsum[q];
+        }
+        const int group_row = row_policy.weight_row(row_begin, 0);
+        const int token     = token0 + local_token;
+        float sig           = 0.0F;
+        float xval          = 0.0F;
+        if (local_token < kTile && token < live_tokens) {
+            xval = output.load_stream_xn(group_row, token, s);
+            sig  = sigmoid(val * scale(row_policy.weight_row(row_begin, s)));
+        }
+        const float sig1 = __shfl_down_sync(kFullWarpMask, sig, 8);
+        const float x1   = __shfl_down_sync(kFullWarpMask, xval, 8);
+        const float sig2 = __shfl_down_sync(kFullWarpMask, sig, 16);
+        const float x2   = __shfl_down_sync(kFullWarpMask, xval, 16);
+        const float sig3 = __shfl_down_sync(kFullWarpMask, sig, 24);
+        const float x3   = __shfl_down_sync(kFullWarpMask, xval, 24);
+        if (lane < kTile && token0 + lane < live_tokens) {
+            float sum = sig * xval;
+            sum       = fmaf(sig1, x1, sum);
+            sum       = fmaf(sig2, x2, sum);
+            sum       = fmaf(sig3, x3, sum);
+            output.store_mix(group_row, token0 + lane, sum);
         }
     } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 8) {
         // Fast path for OutGrMix C2/C4/C8 (n8192_k256): 6 shuffles per token + 3 gather shuffles
