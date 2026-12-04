@@ -84,6 +84,9 @@ public:
     void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
+    void mtp_layer_attn(const float* x_src, const StepIo& io, cudaStream_t s);
+    void mtp_layer_mlp(float* x_inout, const StepIo& io, cudaStream_t s);
+    void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);

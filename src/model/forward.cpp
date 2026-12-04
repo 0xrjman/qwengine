@@ -319,7 +319,7 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s) {
     moe(L.moe, l, ws.X, io, s);
 }
 
-void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
+void Forward::mtp_layer_attn(const float* x_src, const StepIo& io, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     const MtpWeights& m = ctx_.weights->mtp();
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
@@ -333,8 +333,43 @@ void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
     qsa(m.attn, kMtpCache, -1, ws.X_mtp, io, s);
-    gr_read(m.mlp_gr, ws.X_mtp, T, s);
-    moe(m.moe, -1, ws.X_mtp, io, s);
+}
+
+void Forward::mtp_layer_mlp(float* x_inout, const StepIo& io, cudaStream_t s) {
+    const MtpWeights& m = ctx_.weights->mtp();
+    gr_read(m.mlp_gr, x_inout, io.T, s);
+    moe(m.moe, -1, x_inout, io, s);
+}
+
+void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
+    mtp_layer_attn(x_src, io, s);
+    mtp_layer_mlp(ctx_.ws->X_mtp, io, s);
+}
+
+void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const MtpWeights& m     = ctx_.weights->mtp();
+    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
+    if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
+    const int32_t T = io.T;
+    k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);
+    dense(ws.hid_n, T * dims::kStreams, m.fc_hidden, k::linear_store_bf16(ws.h), s);
+    k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X_mtp, ws.emb, s);
+    k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
+    dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
+    k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
+    gr_read(m.attn_gr, ws.X_mtp, T, s);
+    // Prefill only needs MTP's KV cache and indexer state; attention/O/MLP/MoE outputs are unused.
+    const QsaWeights& w = m.attn;
+    dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
+    dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    k::qsa_qk_norm_rope(ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q, ws.k, s);
+    k::qsa_kv_append(st.kv, ws.k,
+                     ws.qkv + dims::kQsaQProjRows + dims::kQsaKvHeads * dims::kQsaHeadDim,
+                     dims::kQsaQkvRows, io.positions, T, s);
+    k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                       st.block_keys, ws.q_idx, s);
 }
 
 }  // namespace qwengine::model

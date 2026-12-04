@@ -138,9 +138,9 @@ const std::array kEntries{
     Bf16Entry{8192, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{2048, 2048, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{248320, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
-    Bf16Entry{257, 2048, F, launch_gemv<1, 2, 4, F>, nullptr},
-    Bf16Entry{64, 2048, F, launch_gemv<1, 2, 4, F>, nullptr},
-    Bf16Entry{640, 2048, S, launch_gemv<1, 2, 4, S>, nullptr},
+    Bf16Entry{257, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
+    Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
+    Bf16Entry{640, 2048, S, launch_gemv<1, 1, 8, S>, nullptr},
 };
 
 const Bf16Entry* find_entry(std::int32_t n, std::int32_t k) {

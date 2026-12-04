@@ -91,11 +91,23 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s) {
     bio.tokens    = scratch_->alignment_ids;
     bio.positions = in_dev_->positions;
     bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
-    fwd.mtp_layer(x_src, bio, s);
-    step_select_hidden(ws.X_mtp, out_dev_, x_ar_, s);
-    fwd.final_mixer(m.mixer, x_ar_, 1, ws.mix, s);
-    draft_tokens(1, &scratch_->bridge_pos, 0, &dists_->next[0], s);
-    step_ar_advance(nullptr, nullptr, out_dev_, scratch_, 0, s);
+    if (T == 1) {
+        fwd.mtp_layer(x_src, bio, s);
+        fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
+        draft_tokens(1, &scratch_->bridge_pos, 0, &dists_->next[0], s);
+        step_ar_advance(ws.X_mtp, x_ar_, out_dev_, scratch_, 0, s);
+    } else {
+        fwd.mtp_layer_attn(x_src, bio, s);
+        step_select_hidden(ws.X_mtp, out_dev_, x_ar_, s);
+        StepIo mio1;
+        mio1.T         = 1;
+        mio1.positions = &scratch_->bridge_pos;
+        mio1.pass      = Pass::Decode;
+        fwd.mtp_layer_mlp(x_ar_, mio1, s);
+        fwd.final_mixer(m.mixer, x_ar_, 1, ws.mix, s);
+        draft_tokens(1, &scratch_->bridge_pos, 0, &dists_->next[0], s);
+        step_ar_advance(nullptr, nullptr, out_dev_, scratch_, 0, s);
+    }
     for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
         StepIo aio;
         aio.T         = 1;
