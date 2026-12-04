@@ -121,16 +121,31 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     // Butterfly reduction: every lane holds every total; lane t finishes token t.
     static_assert(Tokens <= 32);
     float totals[RowsPerWarp * Tokens];
-    if constexpr (Tokens == 3 || Tokens == 4) {
+    if constexpr (Tokens >= 3 && Tokens <= 8) {
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
             const float s4 =
-                warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens == 4 ? acc[r][3] : 0.f, lane);
+                warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens >= 4 ? acc[r][3] : 0.f, lane);
             totals[0 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 0);
             totals[1 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 8);
             totals[2 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 16);
-            if constexpr (Tokens == 4) {
+            if constexpr (Tokens >= 4) {
                 totals[3 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 24);
+            }
+            if constexpr (Tokens == 5) {
+                totals[4 * RowsPerWarp + r] = warp_sum(acc[r][4]);
+            } else if constexpr (Tokens >= 6) {
+                const float s8 =
+                    warp_sum4(acc[r][4], acc[r][5], Tokens >= 7 ? acc[r][6] : 0.f,
+                              Tokens >= 8 ? acc[r][7] : 0.f, lane);
+                totals[4 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 0);
+                totals[5 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 8);
+                if constexpr (Tokens >= 7) {
+                    totals[6 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 16);
+                }
+                if constexpr (Tokens >= 8) {
+                    totals[7 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 24);
+                }
             }
         }
     } else {

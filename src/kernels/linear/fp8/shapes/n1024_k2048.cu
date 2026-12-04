@@ -6,15 +6,15 @@ namespace qwengine::kernels::detail {
 namespace {
 using Geometry       = Fp8Geometry<1024, 2048>;
 constexpr auto kKind = LinearEpilogue::SwiGlu;
-using Gemv = Fp8GemvSchedule<4, 2, 16, 1, Fp8CodeCache::Default, 2, 2>;
-using C2   = Fp8SimtSchedule<4, 2, 16, 2, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C4   = Fp8SimtSchedule<4, 2, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C8   = Fp8SimtSchedule<4, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C16  = Fp8SimtSchedule<4, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::TokenTilesContiguous, 2>;
+using Gemv = Fp8GemvSchedule<2, 2, 16, 1, Fp8CodeCache::Default, 2, 4, 1>;
+using C2   = Fp8SimtSchedule<2, 2, 16, 2, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
+using C4   = Fp8SimtSchedule<2, 2, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
+using C8   = Fp8SimtSchedule<2, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
+using C16  = Fp8SimtSchedule<2, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::TokenTilesContiguous, 2, 1>;
 
 Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>;

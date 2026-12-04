@@ -54,5 +54,10 @@ extern const Fp8ShapeEntry kFp8N2048K2048;
 extern const Fp8ShapeEntry kFp8N248320K2048;
 extern const Fp8ShapeEntry kFp8N32768K2048;  // MTP draft head (draft-vocabulary lm_head rows)
 extern const Fp8ShapeEntry kFp8N49152K2048;
+extern const Fp8ShapeEntry kFp8N512K2048;          // DFlash2 conv proj & context kv_proj
+extern const Fp8ShapeEntry kFp8N2560K2048;         // DFlash2 fused qkv_proj
+extern const Fp8ShapeEntry kFp8N12288K2048SwiGlu;  // DFlash2 fused gate_up_proj + SwiGLU
+extern const Fp8ShapeEntry kFp8N2048K6144;         // DFlash2 MLP down_proj
+extern const Fp8ShapeEntry kFp8N2048K10240;        // DFlash2 target feature fusion fc
 
 } // namespace qwengine::kernels::detail

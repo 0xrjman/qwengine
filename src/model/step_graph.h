@@ -23,7 +23,7 @@ struct StepResult {
   int32_t licensed[kStepMaxTokens] = {};
   int32_t count = 0;     // licensed tokens (accepted + 1)
   int32_t accepted = 0;  // accepted drafts
-  int32_t mtp_drafts[kMtpDrafts] = {};
+  int32_t mtp_drafts[kStepMaxTokens] = {};
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
   float target_gap[kStepMaxTokens] = {};  // populated only with logit diagnostics enabled
   double seconds = 0;    // launch -> outputs available
@@ -32,11 +32,13 @@ struct StepResult {
 
 class StepRunner {
  public:
-  StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics = false);
+  StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics = false,
+             bool dflash = false);
   StepRunner(const StepRunner&) = delete;
   StepRunner& operator=(const StepRunner&) = delete;
 
   [[nodiscard]] bool mtp() const noexcept { return mtp_; }
+  [[nodiscard]] bool dflash() const noexcept { return dflash_; }
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
@@ -68,6 +70,7 @@ class StepRunner {
   ModelRuntime& rt_;
   bool use_graphs_;
   bool mtp_;
+  bool dflash_;
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
   DeviceBuffer dev_;
@@ -83,7 +86,7 @@ class StepRunner {
   StepOutDev* out_host_ = nullptr;
   const StepInDev* in_mapped_ = nullptr;  // device aliases of in_host_ / out_host_
   StepOutDev* out_mapped_ = nullptr;
-  std::array<int32_t, kMtpDrafts> last_mtp_{};  // drafts of the previous result (dists_->next)
+  std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
   std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1> graphs_{};
 };

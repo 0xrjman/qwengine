@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
@@ -222,6 +223,91 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 fwd.lm_head(ws.mix, 1, ws.logits, s);
             });
         }
+        if (rt.has_dflash()) {
+            const auto& df  = rt.dflash_weights();
+            const auto& cfg = df.config();
+            constexpr int32_t B = k::kDflashBlockSize;
+            constexpr int32_t S = k::kDflashDraftSlots;
+            us["19_df_ctx_mat"] += timer.measure_us(s, [&] {
+                fwd.dflash_context_materialize(T, nullptr, nullptr, rt.position(), s);
+            });
+            // Measure individual DFlash2 block stages
+            int32_t h_anc = 100, h_fr = rt.position() + T;
+            CUDA_CHECK(cudaMemcpy(ws.tokens, &h_anc, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(ws.positions, &h_fr, 4, cudaMemcpyHostToDevice));
+            us["20_df_embed"] += timer.measure_us(s, [&] {
+                k::dflash_embed_block(wts.embedding().device, ws.tokens, cfg.mask_token_id,
+                                      df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
+                                      ws.dflash_n, ws.positions, nullptr, ws.dflash_frontier, s);
+            });
+            for (int32_t l = 0; l < k::kDflashLayers; ++l) {
+                const auto& L = df.layer(l);
+                us["21_df_conv_prep_x10"] += timer.measure_us(s, [&] {
+                    k::linear_fp8(ws.dflash_n, B, fp8(L.attention_conv.kernel_projection),
+                                  k::linear_store_bf16(ws.dflash_conv_proj), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj,
+                                           L.attention_conv.base_kernel, B, ws.dflash_conv_in, s);
+                });
+                us["22_df_qkv_rope_x5"] += timer.measure_us(s, [&] {
+                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
+                                  k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
+                                           cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                           s);
+                });
+                us["23_df_swa_attn_x5"] += timer.measure_us(s, [&] {
+                    k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                            st.dflash_k_ring(l), st.dflash_v_ring(l),
+                                            ws.dflash_frontier, B, cfg.sliding_window,
+                                            k::kDflashRingCapacity, cfg.is_causal,
+                                            ws.dflash_attn_out, ws.dflash_attn_ws, s);
+                });
+                us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
+                    k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
+                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                      L.attention_conv.base_kernel, ws.dflash_x,
+                                                      L.post_attention_layernorm, B, 0,
+                                                      cfg.rms_norm_eps, ws.dflash_n, s);
+                });
+                us["21_df_conv_prep_x10"] += timer.measure_us(s, [&] {
+                    k::linear_fp8(ws.dflash_n, B, fp8(L.mlp_conv.kernel_projection),
+                                  k::linear_store_bf16(ws.dflash_conv_proj), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel,
+                                           B, ws.dflash_conv_in, s);
+                });
+                us["25_df_mlp_x5"] += timer.measure_us(s, [&] {
+                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
+                                  k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
+                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    const bool last = (l + 1 == k::kDflashLayers);
+                    k::dflash_conv_finish_add_rmsnorm(
+                        ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.dflash_x,
+                        last ? df.norm() : df.layer(l + 1).input_layernorm, B, last ? 1 : 0,
+                        cfg.rms_norm_eps, ws.dflash_n, s);
+                });
+            }
+            const bool use_short = rt.options().dflash_use_draft_head && wts.draft_head().codes;
+            const int32_t vocab  = use_short ? wts.draft_head().n : dims::kVocab;
+            us["26_df_head_x7"] += timer.measure_us(s, [&] {
+                if (use_short) fwd.draft_head(ws.dflash_n, S, ws.logits, s);
+                else fwd.lm_head(ws.dflash_n, S, ws.logits, s);
+            });
+            us["27_df_topk16_sel"] += timer.measure_us(s, [&] {
+                k::dflash_topk16(ws.logits, S, vocab, use_short ? wts.draft_vocab() : nullptr,
+                                 ws.dflash_topk_ws, ws.dflash_topk_vals, ws.dflash_topk_ids, s);
+                k::linear_bf16(ws.dflash_n, S, bf16(df.selector().hidden_projection),
+                               k::linear_store_f32(ws.dflash_g), fwd.context().cublas, ws.linear_ws,
+                               ws.linear_ws_bytes, s);
+            });
+        }
         if (rt.options().mtp) {
             us["18_mtp_layer_x3"] += timer.measure_us(s, [&] {
                 StepIo mio = io;
@@ -268,6 +354,9 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
             if (a == "--model-dir" && i + 1 < argc) opt.model_dir = argv[++i];
+            else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
+            else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
+            else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
@@ -275,7 +364,7 @@ int main(int argc, char** argv) {
         }
 
         ModelRuntime rt(opt);
-        StepRunner runner(rt, /*use_graphs=*/true, opt.mtp);
+        StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());
 
         // Prefill `ctx_pos` tokens
         std::vector<int32_t> prompt(std::size_t(ctx_pos), 100);
@@ -300,7 +389,8 @@ int main(int argc, char** argv) {
                   << "CUDA-graph T=1 decode: " << (sum_t1 / 40.0 * 1e6) << " us/step ("
                   << (40.0 / sum_t1) << " tok/s)\n";
 
-        if (opt.mtp) {
+        if (rt.options().mtp || rt.has_dflash()) {
+            const char* tag = rt.has_dflash() ? "DFlash2" : "MTP";
             auto measure_width = [&](int drafts) {
                 std::vector<int32_t> d(std::size_t(drafts), 100);
                 for (int i = 0; i < 8; ++i) {
@@ -313,22 +403,29 @@ int main(int argc, char** argv) {
                     sum += r.seconds;
                     anchor = r.licensed[r.count - 1];
                 }
-                std::cout << "CUDA-graph T=" << (drafts + 1) << " verify+MTP: "
+                std::cout << "CUDA-graph T=" << (drafts + 1) << " verify+" << tag << ": "
                           << (sum / 40.0 * 1e6) << " us/step (" << (40.0 / sum) << " steps/s)\n";
             };
             measure_width(1);
             measure_width(2);
             measure_width(3);
             measure_width(4);
+            if (rt.has_dflash()) {
+                measure_width(5);
+                measure_width(6);
+                measure_width(7);
+            }
         }
 
         // 2. Stage-by-stage breakdown
         rt.reset_sequence();
         rt.prefill(prompt);
-        profile_step_breakdown(rt, 1, iters);
-        rt.reset_sequence();
-        rt.prefill(prompt);
-        profile_step_breakdown(rt, 4, iters);
+        profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
+        if (!rt.has_dflash()) {
+            rt.reset_sequence();
+            rt.prefill(prompt);
+            profile_step_breakdown(rt, 4, iters);
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';

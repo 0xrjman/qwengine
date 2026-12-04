@@ -385,12 +385,12 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                                float* __restrict__ X) {
     constexpr int K = I, R = H;
     constexpr int CB = K / 2, SB = K / 16;
-    constexpr int kPartStages = MaxM <= 4 ? 2 : 1;
+    constexpr int kPartStages = 2;
+    constexpr int kYbufStride = TILE + 2;  // 18 floats -> 8*18=144=16 mod 32 -> zero bank conflicts on epilogue reads
     __shared__ float part[kPartStages][DOWN_WARPS][32][4];
-    __shared__ float ybuf[TOPK * MaxM][MaxM][TILE];
+    __shared__ float ybuf[MaxM][TOPK][kYbufStride];
     __shared__ int uexp[TOPK * MaxM];
     __shared__ unsigned long long umask[TOPK * MaxM];
-    __shared__ std::uint8_t slot_u[TOPK * MaxM];
     __shared__ int nuniq;
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -411,10 +411,6 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
             const std::uint64_t mask = slot_mask(e, lo, hi);
             remaining &= ~mask;
             if (lane == 0) uexp[u] = e, umask[u] = mask;
-            if ((mask >> lane) & 1) slot_u[lane] = std::uint8_t(u);
-            if constexpr (MaxM > 4) {
-                if ((mask >> (lane + 32)) & 1) slot_u[lane + 32] = std::uint8_t(u);
-            }
         }
         if (lane == 0) nuniq = u;
     }
@@ -477,7 +473,9 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         __syncthreads();
         if (threadIdx.x < DOWN_PAR * 32 && base + (threadIdx.x >> 5) < U) {
             const int pp = threadIdx.x >> 5;
-            const float wf = wfactor[uexp[base + pp]];
+            const int uu = base + pp;
+            const float wf = wfactor[uexp[uu]];
+            const std::uint64_t um = umask[uu];
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int j = 0; j < DOWN_GROUPS; ++j)
@@ -485,37 +483,40 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                 for (int v = 0; v < 4; ++v) s[v] += part[st][pp * DOWN_GROUPS + j][lane][v];
 #pragma unroll
             for (int v = 0; v < 4; ++v) s[v] *= wf;
-            float(&y)[MaxM][TILE] = ybuf[base + pp];
             const int n0 = 2 * t;
             const int n1 = 2 * t + 1;
-            const int sw = (n0 & 2) << 2;
             if (n0 < MaxM) {
-                y[n0][g ^ sw]       = s[0];
-                y[n0][(g + 8) ^ sw] = s[2];
+                std::uint32_t km0 = std::uint32_t(um >> (8 * n0)) & 0xffu;
+                while (km0) {
+                    const int k = __ffs(km0) - 1;
+                    km0 &= km0 - 1;
+                    ybuf[n0][k][g]     = s[0];
+                    ybuf[n0][k][g + 8] = s[2];
+                }
             }
             if (n1 < MaxM) {
-                y[n1][g ^ sw]       = s[1];
-                y[n1][(g + 8) ^ sw] = s[3];
+                std::uint32_t km1 = std::uint32_t(um >> (8 * n1)) & 0xffu;
+                while (km1) {
+                    const int k = __ffs(km1) - 1;
+                    km1 &= km1 - 1;
+                    ybuf[n1][k][g]     = s[1];
+                    ybuf[n1][k][g + 8] = s[3];
+                }
             }
         }
-        if constexpr (kPartStages == 1) {
-            __syncthreads();
-        } else {
-            stage ^= 1;
-        }
+        stage ^= 1;
     }
-    if constexpr (kPartStages > 1) __syncthreads();
+    __syncthreads();
 
     if (threadIdx.x < TILE * M) {
         const int r = threadIdx.x & (TILE - 1);
         const int n = threadIdx.x / TILE;
         const int ch = tile * TILE + r;
-        const int r_sw = r ^ ((n & 2) << 2);
         float acc = 0.f;
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             const int sl = n * TOPK + k;
-            acc = fmaf(ld_dep(wts + sl), ybuf[slot_u[sl]][n][r_sw], acc);
+            acc = fmaf(ld_dep(wts + sl), ybuf[n][k][r], acc);
         }
         if (y_shared != nullptr) acc += pre_ys;
         float* xbase = X + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;

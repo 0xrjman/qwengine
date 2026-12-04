@@ -10,6 +10,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/qsa/qsa.h"
 #include "model/config.h"
+#include "model/dflash_weights.h"
 #include "model/forward.h"
 #include "model/state.h"
 #include "model/weights.h"
@@ -17,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -24,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace qwengine::model {
 
@@ -35,6 +38,8 @@ struct RuntimeOptions {
     bool dense_bf16                  = false;
     kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
     bool mtp                         = true;
+    std::filesystem::path dflash_dir;
+    bool dflash_use_draft_head       = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
 };
@@ -60,6 +65,8 @@ public:
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
+    [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -95,6 +102,11 @@ public:
     // Advance position/history after tokens were committed by a decode/verify step.
     void commit(std::span<const int32_t> tokens);
 
+    // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
+    void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
+    void note_dflash_tokens(std::span<const int32_t> tokens);
+    void sync_dflash_supplement(cudaStream_t s);
+
     // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
     [[nodiscard]] std::size_t snapshot_bytes() const;
     void snapshot_to(void* host) const;
@@ -112,6 +124,7 @@ private:
     cudaStream_t bg_stream_  = nullptr;  // lowest priority; verify GDN/PLE folds
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
     ModelWeights weights_;
+    DFlashWeights dflash_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
@@ -123,6 +136,16 @@ private:
     int32_t position_  = 0;
     int32_t last_rows_ = 0;
     uint32_t seq_      = 0;
+
+    // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
+    std::vector<uint8_t> dflash_in_draft_vocab_;
+    std::vector<uint32_t> dflash_supp_stamp_;
+    uint32_t dflash_supp_epoch_ = 1;
+    std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids_{};
+    int32_t dflash_supp_count_     = 0;
+    int32_t dflash_supp_write_pos_ = 0;
+    bool dflash_supp_dirty_        = true;
+    std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
 };
 
 }  // namespace qwengine::model

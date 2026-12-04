@@ -194,53 +194,104 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
 
         const int value_begin = phase * kValuesPerPhase + lane * Schedule::kValuesPerLane;
-        Fp8ActivationPack<Schedule::kValuesPerLane> activation[kTile];
-        if constexpr (Schedule::kActivationAccess == Fp8SimtActivationAccess::SharedPhase) {
-            __syncthreads();
+        constexpr int kChainMask = Schedule::kAccumulatorChains - 1;
+        if constexpr (Schedule::kActivationAccess == Fp8SimtActivationAccess::TokenPacked &&
+                      Schedule::kValuesPerLane >= 16 && kTile >= 8) {
+            // Stream activations in 8-element (uint4) chunks for wide token tiles (T >= 8),
+            // cutting live activation registers from 64 to 32 with identical uint4 loads and
+            // bit-exact FP32 FMA order.
+            constexpr int kActChunks = Schedule::kValuesPerLane / 8;
 #pragma unroll
-            for (int local_token = 0; local_token < kTile; ++local_token) {
-                if (token0 + local_token < ActiveTokens) {
-                    activation[local_token] = load_fp8_activation_pack<Schedule::kValuesPerLane>(
-                        shared.activation + local_token * kValuesPerPhase +
-                        lane * Schedule::kValuesPerLane);
+            for (int act_chunk = 0; act_chunk < kActChunks; ++act_chunk) {
+                Fp8ActivationPack<8> activation[kTile];
+#pragma unroll
+                for (int local_token = 0; local_token < kTile; ++local_token) {
+                    const int token = token0 + local_token;
+                    if (token < ActiveTokens) {
+                        activation[local_token] = load_fp8_activation_pack<8>(
+                            activations +
+                            static_cast<std::int64_t>(min(token, live_tokens - 1)) *
+                                Geometry::kInputRows +
+                            value_begin + act_chunk * 8);
+                    }
+                }
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int pair = act_chunk * 4 + sub;
+                    float2 weights[kRows];
+#pragma unroll
+                    for (int local_row = 0; local_row < kRows; ++local_row) {
+                        const std::uint32_t word = row_codes[local_row].words[pair >> 1];
+                        const std::uint16_t packed =
+                            static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                        weights[local_row] = decode_fp8_e4m3x2(packed);
+                    }
+#pragma unroll
+                    for (int local_token = 0; local_token < kTile; ++local_token) {
+                        if (token0 + local_token >= ActiveTokens) { continue; }
+                        const float2 value =
+                            bf16x2_bits_to_float2(activation[local_token].words[sub]);
+#pragma unroll
+                        for (int local_row = 0; local_row < kRows; ++local_row) {
+                            accumulators[local_row][local_token][(2 * pair) & kChainMask] =
+                                fmaf(weights[local_row].x, value.x,
+                                     accumulators[local_row][local_token][(2 * pair) & kChainMask]);
+                            accumulators[local_row][local_token][(2 * pair + 1) & kChainMask] =
+                                fmaf(weights[local_row].y, value.y,
+                                     accumulators[local_row][local_token]
+                                                 [(2 * pair + 1) & kChainMask]);
+                        }
+                    }
                 }
             }
         } else {
+            Fp8ActivationPack<Schedule::kValuesPerLane> activation[kTile];
+            if constexpr (Schedule::kActivationAccess == Fp8SimtActivationAccess::SharedPhase) {
+                __syncthreads();
 #pragma unroll
-            for (int local_token = 0; local_token < kTile; ++local_token) {
-                const int token = token0 + local_token;
-                if (token < ActiveTokens) {
-                    activation[local_token] = load_fp8_activation_pack<Schedule::kValuesPerLane>(
-                        activations +
-                        static_cast<std::int64_t>(min(token, live_tokens - 1)) *
-                            Geometry::kInputRows +
-                        value_begin);
+                for (int local_token = 0; local_token < kTile; ++local_token) {
+                    if (token0 + local_token < ActiveTokens) {
+                        activation[local_token] = load_fp8_activation_pack<Schedule::kValuesPerLane>(
+                            shared.activation + local_token * kValuesPerPhase +
+                            lane * Schedule::kValuesPerLane);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int local_token = 0; local_token < kTile; ++local_token) {
+                    const int token = token0 + local_token;
+                    if (token < ActiveTokens) {
+                        activation[local_token] = load_fp8_activation_pack<Schedule::kValuesPerLane>(
+                            activations +
+                            static_cast<std::int64_t>(min(token, live_tokens - 1)) *
+                                Geometry::kInputRows +
+                            value_begin);
+                    }
                 }
             }
-        }
 
-        constexpr int kChainMask = Schedule::kAccumulatorChains - 1;
 #pragma unroll
-        for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
-            float2 weights[kRows];
-#pragma unroll
-            for (int local_row = 0; local_row < kRows; ++local_row) {
-                const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
-                const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-                weights[local_row]         = decode_fp8_e4m3x2(packed);
-            }
-#pragma unroll
-            for (int local_token = 0; local_token < kTile; ++local_token) {
-                if (token0 + local_token >= ActiveTokens) { continue; }
-                const float2 value = bf16x2_bits_to_float2(activation[local_token].words[pair]);
+            for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
+                float2 weights[kRows];
 #pragma unroll
                 for (int local_row = 0; local_row < kRows; ++local_row) {
-                    accumulators[local_row][local_token][(2 * pair) & kChainMask] =
-                        fmaf(weights[local_row].x, value.x,
-                             accumulators[local_row][local_token][(2 * pair) & kChainMask]);
-                    accumulators[local_row][local_token][(2 * pair + 1) & kChainMask] =
-                        fmaf(weights[local_row].y, value.y,
-                             accumulators[local_row][local_token][(2 * pair + 1) & kChainMask]);
+                    const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
+                    const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                    weights[local_row]         = decode_fp8_e4m3x2(packed);
+                }
+#pragma unroll
+                for (int local_token = 0; local_token < kTile; ++local_token) {
+                    if (token0 + local_token >= ActiveTokens) { continue; }
+                    const float2 value = bf16x2_bits_to_float2(activation[local_token].words[pair]);
+#pragma unroll
+                    for (int local_row = 0; local_row < kRows; ++local_row) {
+                        accumulators[local_row][local_token][(2 * pair) & kChainMask] =
+                            fmaf(weights[local_row].x, value.x,
+                                 accumulators[local_row][local_token][(2 * pair) & kChainMask]);
+                        accumulators[local_row][local_token][(2 * pair + 1) & kChainMask] =
+                            fmaf(weights[local_row].y, value.y,
+                                 accumulators[local_row][local_token][(2 * pair + 1) & kChainMask]);
+                    }
                 }
             }
         }

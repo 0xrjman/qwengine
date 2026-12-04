@@ -4,8 +4,10 @@
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
 // final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+#include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "model/dflash_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
 #include "model/workspace.h"
@@ -60,6 +62,7 @@ struct ForwardContext {
     // MoE shared expert).
     cudaStream_t aux_stream              = nullptr;
     const RuntimeAblation* ablation      = nullptr;
+    const DFlashWeights* dflash          = nullptr;
 };
 
 class Forward {
@@ -87,6 +90,18 @@ public:
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s);
     void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
+
+    // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
+    // valid_count guard so only committed rows enter the sliding-window ring).
+    void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
+                                    const int32_t* valid_count_dev, int32_t pos0_host,
+                                    cudaStream_t s);
+    // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
+    void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
+                            const int32_t* add_count_dev, const uint32_t* seq_dev,
+                            const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
+                            kernels::DraftDistribution* dists_out, bool use_draft_head,
+                            cudaStream_t s);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);

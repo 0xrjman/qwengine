@@ -74,6 +74,8 @@ engine::SpeculationMode to_mode(SpeculativeBackend backend) {
         return engine::SpeculationMode::None;
     case SpeculativeBackend::Mtp:
         return engine::SpeculationMode::Mtp;
+    case SpeculativeBackend::DFlash:
+        return engine::SpeculationMode::DFlash;
     case SpeculativeBackend::Lookup:
         return engine::SpeculationMode::Lookup;
     case SpeculativeBackend::Auto:
@@ -281,12 +283,25 @@ void Engine::Impl::start_runtime() {
     std::size_t free_before = 0, total = 0;
     cudaMemGetInfo(&free_before, &total);
 
-    const bool mtp = options.speculative.backend == SpeculativeBackend::Auto ||
-                     options.speculative.backend == SpeculativeBackend::Mtp;
+    std::filesystem::path dflash_dir = options.dflash_dir;
+    if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash) {
+        if (std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
+            dflash_dir = options.model_dir / "dflash2";
+        } else {
+            throw StartupError("--spec dflash requires --dflash-dir PATH");
+        }
+    }
+    const bool dflash = !dflash_dir.empty() &&
+                        (options.speculative.backend == SpeculativeBackend::Auto ||
+                         options.speculative.backend == SpeculativeBackend::DFlash);
+    const bool mtp = !dflash && (options.speculative.backend == SpeculativeBackend::Auto ||
+                                 options.speculative.backend == SpeculativeBackend::Mtp);
     model::RuntimeOptions ro;
-    ro.model_dir     = options.model_dir;
-    ro.max_context   = static_cast<std::int32_t>(options.max_context);
-    ro.prefill_chunk = static_cast<std::int32_t>(options.prefill_chunk);
+    ro.model_dir             = options.model_dir;
+    ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
+    ro.dflash_use_draft_head = options.dflash_use_draft_head;
+    ro.max_context           = static_cast<std::int32_t>(options.max_context);
+    ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
     case KvCacheStorage::K8V8:
         ro.kv = kernels::QsaKvFormat::K8V8;
@@ -303,12 +318,15 @@ void Engine::Impl::start_runtime() {
     ro.read_threads = options.read_threads;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp);
+    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
+                                                  /*logit_diagnostics=*/false, dflash);
+    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
+                                  : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
-                            ? engine::SpeculationController::kMaxMtpDrafts
+                            ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(
                                   options.speculative.max_mtp_drafts,
-                                  engine::SpeculationController::kMaxMtpDrafts));
+                                  static_cast<std::uint32_t>(source_cap)));
     const int max_look = options.speculative.max_lookup_drafts == 0
                              ? engine::SpeculationController::kMaxLookupDrafts
                              : static_cast<int>(std::min<std::uint32_t>(
@@ -332,7 +350,8 @@ void Engine::Impl::start_runtime() {
     memory.kv_cache             = options.kv_cache;
     memory.device_total_bytes   = total;
     memory.device_free_at_start = free_before;
-    memory.dense_weight_bytes   = rt_->weights().dense_vram_bytes();
+    memory.dense_weight_bytes   =
+        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
@@ -474,6 +493,8 @@ void Engine::Impl::process(RequestState& rq) {
         } else {
             ++local_.snapshot_restores;
             sessions_->drop_above(reused);
+            rt_->reset_dflash_supplement(
+                std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
             spdlog::info("reused {} tokens", reused);
         }
     } catch (...) {
@@ -577,7 +598,7 @@ void Engine::Impl::process(RequestState& rq) {
 
         TokenId anchor = step.licensed[0];
         seq_.push_back(anchor);
-        std::array<std::int32_t, model::kMtpDrafts> mtp_drafts{};
+        std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
         int mtp_available = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));

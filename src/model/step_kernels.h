@@ -34,7 +34,7 @@ struct alignas(16) StepOutDev {
   int32_t accepted;
   int32_t anchor;                    // last licensed token (next step's anchor)
   int32_t length;
-  int32_t mtp_drafts[4];             // next MTP drafts d1..d3
+  int32_t mtp_drafts[kStepMaxTokens];  // next model drafts (3 for MTP, 7 for DFlash2)
   int32_t target[kStepMaxTokens];    // per-column argmax of the verify logits (diagnostics)
   float target_gap[kStepMaxTokens];  // optional diagnostics: top-1 minus top-2 before MTP
 };
@@ -56,7 +56,7 @@ struct alignas(16) StepScratch {
 // column c's (the column of the accepted count becomes next[0]).
 struct alignas(16) StepDraftDists {
   kernels::DraftDistribution bridge[kStepMaxTokens];
-  kernels::DraftDistribution next[4];
+  kernels::DraftDistribution next[kStepMaxTokens];
 };
 
 // dst <- src, `bytes` a multiple of 16: step inputs/outputs between device memory and

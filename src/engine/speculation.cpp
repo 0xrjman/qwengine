@@ -16,6 +16,7 @@ static_assert(1 + SpeculationController::kMaxLookupDrafts <= SpeculationControll
 std::optional<SpeculationMode> parse_speculation_mode(std::string_view s) {
   if (s == "auto") return SpeculationMode::Auto;
   if (s == "mtp") return SpeculationMode::Mtp;
+  if (s == "dflash") return SpeculationMode::DFlash;
   if (s == "lookup") return SpeculationMode::Lookup;
   if (s == "none") return SpeculationMode::None;
   return std::nullopt;
@@ -25,6 +26,7 @@ const char* to_string(SpeculationMode m) {
   switch (m) {
     case SpeculationMode::Auto: return "auto";
     case SpeculationMode::Mtp: return "mtp";
+    case SpeculationMode::DFlash: return "dflash";
     case SpeculationMode::Lookup: return "lookup";
     case SpeculationMode::None: return "none";
   }
@@ -42,8 +44,12 @@ const char* to_string(SpecSource s) {
 
 SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
     : mode_(mode),
-      max_mtp_(std::clamp(max_mtp, 0, kMaxMtpDrafts)),
-      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)) {}
+      max_mtp_(std::clamp(max_mtp, 0, kMaxModelDrafts)),
+      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)) {
+  if (mode_ == SpeculationMode::DFlash || max_mtp_ > kMaxMtpDrafts) {
+    mtp_accept_ = kDflashAcceptance;
+  }
+}
 
 int SpeculationController::window_index(int window) {
   for (size_t i = 0; i < kLookupWindows.size(); ++i)
@@ -69,7 +75,7 @@ double SpeculationController::step_latency(int T) const {
 double SpeculationController::expected_tokens(SpecSource source, int k, double p) const {
   double tokens = 1.0, run = 1.0;
   if (source == SpecSource::Mtp) {
-    for (int i = 0; i < std::clamp(k, 0, kMaxMtpDrafts); ++i) tokens += (run *= mtp_accept_[size_t(i)]);
+    for (int i = 0; i < std::clamp(k, 0, max_mtp_); ++i) tokens += (run *= mtp_accept_[size_t(i)]);
   } else if (source == SpecSource::Lookup) {
     for (int i = 0; i < std::clamp(k, 0, kMaxLookupDrafts); ++i) tokens += (run *= p);
   }
@@ -77,7 +83,7 @@ double SpeculationController::expected_tokens(SpecSource source, int k, double p
 }
 
 double SpeculationController::expected_value(SpecSource source, int k, double lookup_token_prob) const {
-  if (source == SpecSource::Mtp) k = std::clamp(k, 0, kMaxMtpDrafts);
+  if (source == SpecSource::Mtp) k = std::clamp(k, 0, max_mtp_);
   else if (source == SpecSource::Lookup) k = std::clamp(k, 0, kMaxLookupDrafts);
   else k = 0;
   return expected_tokens(source, k, lookup_prob(float(lookup_token_prob), 0)) / step_latency(1 + k);
@@ -85,7 +91,8 @@ double SpeculationController::expected_value(SpecSource source, int k, double lo
 
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
                                            float lookup_token_prob, int lookup_window) {
-  const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp;
+  const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
+                       mode_ == SpeculationMode::DFlash;
   const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
   const int kmtp = use_mtp ? std::clamp(mtp_drafts_available, 0, max_mtp_) : 0;
   const int klook = use_lookup ? std::clamp(lookup_drafts_available, 0, max_lookup_) : 0;
@@ -94,11 +101,23 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     return expected_tokens(source, k, p) / step_latency(1 + k);
   };
 
+  if (mode_ == SpeculationMode::DFlash) {
+    SpecDecision d{kmtp > 0 ? SpecSource::Mtp : SpecSource::None, kmtp,
+                   kmtp > 0 ? value(SpecSource::Mtp, kmtp) : 1.0 / step_latency(1)};
+    ++stats_[size_t(d.source)].decisions;
+    return d;
+  }
+
   SpecDecision best{SpecSource::None, 0, 1.0 / step_latency(1)};
+  const bool dflash_mode = max_mtp_ > kMaxMtpDrafts;
   // Walk widths in increasing order; a candidate must beat the best by a relative margin, so
   // ties keep the smaller T (and MTP over lookup at equal T).
+  // For DFlash2 (block=7), all 7 drafts are generated in one fixed-cost parallel forward pass
+  // and T=8 costs only ~20% more than T=4, so avoid shrinking DFlash2 into intermediate widths
+  // (k=1..6) where LMS latency noise traps it below optimal throughput; compare full-block DFlash2
+  // directly against Prompt Lookup (1..klook) and plain decode.
   for (int k = 1; k <= std::max(kmtp, klook); ++k) {
-    if (k <= kmtp) {
+    if (k <= kmtp && (!dflash_mode || k == kmtp)) {
       const double v = value(SpecSource::Mtp, k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
     }
@@ -111,7 +130,7 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   // first draft of a source that has one), so that γ keeps being observed. The rounds between
   // probes grow with the throughput the model expects a probe to lose, which keeps that loss
   // within kProbeBudget.
-  if ((kmtp > 0 || klook > 0) && ++since_probe_ >= kProbeInterval) {
+  if (!dflash_mode && (kmtp > 0 || klook > 0) && ++since_probe_ >= kProbeInterval) {
     const SpecSource source = best.source != SpecSource::None
                                   ? best.source
                                   : (kmtp > 0 ? SpecSource::Mtp : SpecSource::Lookup);
@@ -171,7 +190,7 @@ void SpeculationController::record_step(int T, double seconds, double cpu_second
 }
 
 void SpeculationController::age_mtp(int offered) {
-  for (int i = std::max(offered, 0); i < kMaxMtpDrafts; ++i)
+  for (int i = std::max(offered, 0); i < max_mtp_; ++i)
     mtp_weight_[size_t(i)] = std::max(kMinWeight, mtp_weight_[size_t(i)] * kWeightDecay);
 }
 
@@ -181,7 +200,7 @@ void SpeculationController::age_mtp(int offered) {
 void SpeculationController::record_mtp_outcome(int offered, int accepted) {
   if (offered <= 0) return;
   accepted = std::clamp(accepted, 0, offered);
-  const int observed = std::min({offered, accepted + 1, kMaxMtpDrafts});
+  const int observed = std::min({offered, accepted + 1, max_mtp_});
   for (int i = 0; i < observed; ++i) {
     double& w = mtp_weight_[size_t(i)];
     w = std::min(kMaxWeight, w + 1.0);

@@ -99,6 +99,8 @@ void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     if (tokens == 3) return launch_gemv_tokens<3, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens == 4) return launch_gemv_tokens<4, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens == 5) return launch_gemv_tokens<5, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 6) return launch_gemv_tokens<6, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 7) return launch_gemv_tokens<7, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens <= 8) return launch_gemv_tokens<8, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     return launch_gemv_tokens<16, R, RW, KS, Kind>(x, tokens, w, ep, stream);
 }
@@ -153,17 +155,25 @@ const std::array kEntries{
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
     Bf16Entry{640, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
+    // DFlash2 projections (selector hidden_projection + BF16 validation copies).
+    Bf16Entry{256, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
+    Bf16Entry{512, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
+    Bf16Entry{2560, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{12288, 2048, LinearEpilogue::SwiGlu, launch_gemv<2, 2, 2, LinearEpilogue::SwiGlu>,
+              launch_epilogue<LinearEpilogue::SwiGlu>},
+    Bf16Entry{2048, 6144, S, launch_gemv<2, 2, 2, S>, nullptr},
+    Bf16Entry{2048, 10240, S, launch_gemv<2, 2, 2, S>, nullptr},
 };
 
-const Bf16Entry* find_entry(std::int32_t n, std::int32_t k) {
+const Bf16Entry* find_entry(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {
     for (const auto& e : kEntries)
-        if (e.n == n && e.k == k) return &e;
+        if (e.n == n && e.k == k && e.epilogue == epilogue) return &e;
     return nullptr;
 }
 
 const Bf16Entry& require_entry(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {
-    const auto* e = find_entry(n, k);
-    if (e == nullptr || e->epilogue != epilogue) {
+    const auto* e = find_entry(n, k, epilogue);
+    if (e == nullptr) {
         throw std::invalid_argument(std::string("linear_bf16: unregistered N=") +
                                     std::to_string(n) + " K=" + std::to_string(k) + " " +
                                     linear_epilogue_name(epilogue));
@@ -248,8 +258,7 @@ void cublas_gemm(CublasLtContext::Impl& ctx, const __nv_bfloat16* x, std::int32_
 } // namespace
 
 bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {
-    const auto* e = find_entry(n, k);
-    return e != nullptr && e->epilogue == epilogue;
+    return find_entry(n, k, epilogue) != nullptr;
 }
 
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,

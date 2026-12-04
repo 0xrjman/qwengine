@@ -41,10 +41,21 @@ constexpr int32_t kDraftPositionOffset = 2;
 
 }  // namespace
 
-StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics)
-    : rt_(rt), use_graphs_(use_graphs), mtp_(mtp), logit_diagnostics_(logit_diagnostics) {
+StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics,
+                       bool dflash)
+    : rt_(rt),
+      use_graphs_(use_graphs),
+      mtp_(mtp),
+      dflash_(dflash),
+      logit_diagnostics_(logit_diagnostics) {
+    if (mtp_ && dflash_) {
+        throw std::invalid_argument("StepRunner: MTP and DFlash2 are mutually exclusive");
+    }
     if (mtp_ && !rt_.options().mtp) {
         throw std::invalid_argument("StepRunner: MTP requires runtime MTP");
+    }
+    if (dflash_ && !rt_.has_dflash()) {
+        throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2");
     }
     const DevLayout l = dev_layout();
     dev_              = DeviceBuffer(l.total);
@@ -185,8 +196,8 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     if (T == 1) {
         if (raw_greedy_) {
             step_greedy_decode_1(ws.logits, dims::kVocab, in_dev_, out_dev_, scratch_, config_dev_,
-                                 draft, s);
-            transition_done = draft;
+                                 draft && mtp_, s);
+            transition_done = draft && mtp_;
         } else {
             k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions,
                       k::kSamplePurposeDecode, out_dev_->licensed, ws.sample_ws,
@@ -196,10 +207,9 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     } else {
         if (raw_greedy_) {
             step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
-                                      st.gdn_control(), config_dev_, draft, s);
-            transition_done = draft;
+                                      st.gdn_control(), config_dev_, draft && mtp_, s);
+            transition_done = draft && mtp_;
         } else {
-            k::argmax(ws.logits, T, dims::kVocab, out_dev_->target, s);
             CUDA_CHECK(cudaMemcpyAsync(&out_dev_->length, &in_dev_->length, sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, s));
             k::speculative_accept(out_dev_->target, ws.logits, in_dev_->drafts, &in_dev_->k, T - 1,
@@ -210,14 +220,25 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
             step_set_gdn_commit(out_dev_, st.gdn_control(), s);
         }
         // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
-        // MTP draft pass while leaving 42 SMs immediately available on RTX 5090.
+        // draft pass while leaving 42 SMs immediately available on RTX 5090.
         constexpr int32_t kBackgroundFoldCtas = 128;
-        const cudaStream_t bg                 = draft ? fwd.fork_background(s) : nullptr;
+        const bool overlap_fold               = draft || dflash_;
+        const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
                     bg ? kBackgroundFoldCtas : 0);
         k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
     }
-    if (draft) enqueue_mtp(T, ws.X, s, transition_done);
+    if (dflash_) {
+        fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
+        if (draft) {
+            fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
+                                   &out_dev_->licensed_count, &in_dev_->seq, config_dev_,
+                                   out_dev_->mtp_drafts, dists_->next,
+                                   rt_.options().dflash_use_draft_head, s);
+        }
+    } else if (draft && mtp_) {
+        enqueue_mtp(T, ws.X, s, transition_done);
+    }
     fwd.join_background(s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
 }
@@ -230,14 +251,18 @@ StepResult StepRunner::finish(double seconds, bool draft) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(int32_t) * std::size_t(r.count));
-    r.mtp_count = draft ? kMtpDrafts : 0;
-    if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(r.mtp_drafts));
+    const int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpDrafts;
+    r.mtp_count         = draft ? max_d : 0;
+    if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(int32_t) * std::size_t(max_d));
     if (logit_diagnostics_) {
         std::memcpy(r.target_gap, out_host_->target_gap, sizeof(float) * std::size_t(r.count));
     }
     r.seconds       = seconds;
     last_mtp_count_ = r.mtp_count;
-    std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), last_mtp_.begin());
+    last_mtp_.fill(0);
+    if (r.mtp_count > 0) {
+        std::copy_n(r.mtp_drafts, r.mtp_count, last_mtp_.begin());
+    }
     return r;
 }
 
@@ -261,8 +286,15 @@ StepResult StepRunner::first_token(int32_t length) {
     k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions, k::kSamplePurposePrefill,
               out_dev_->licensed, ws.sample_ws, ws.sample_ws_bytes, s);
     step_finish_single(in_dev_, out_dev_, s);
-    const bool draft = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
-    if (draft) {
+    const bool draft_mtp    = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
+    const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
+    const bool draft        = draft_mtp || draft_dflash;
+    if (draft_dflash) {
+        rt_.sync_dflash_supplement(s);
+        fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
+                               config_dev_, out_dev_->mtp_drafts, dists_->next,
+                               rt_.options().dflash_use_draft_head, s);
+    } else if (draft_mtp) {
         CUDA_CHECK(cudaMemcpyAsync(x_ar_, x_last, sizeof(float) * dims::kStreamHidden,
                                    cudaMemcpyDeviceToDevice, s));
         enqueue_mtp(1, x_ar_, s, /*transition_done=*/false);
@@ -282,8 +314,9 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
-    const bool draft = mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1;
-    const bool graph = use_graphs_ && (!mtp_ || draft);
+    const bool draft = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
+                       (dflash_ && rt_.options().max_context - p0 - T >= 1);
+    const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft);
     cudaStream_t s   = rt_.stream();
     const uint32_t seq = rt_.next_seq();
 
@@ -312,6 +345,10 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const auto t0 = std::chrono::steady_clock::now();
     // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
     rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    if (dflash_) {
+        rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
+        rt_.sync_dflash_supplement(s);
+    }
     if (graph) {
         graphs_[std::size_t(T)]->launch(s);
     } else {

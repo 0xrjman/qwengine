@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -45,6 +46,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     const int aux_prio = std::min(least_prio, greatest_prio + 1);
     CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_prio));
 
+    const bool has_dflash = !options_.dflash_dir.empty();
+    if (has_dflash) options_.mtp = false;
+
     try {
         SafetensorsModel sf(options_.model_dir);
         WeightsOptions wopt;
@@ -53,7 +57,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wopt.read_threads     = options_.read_threads;
         weights_              = ModelWeights::load(sf, stream_, wopt);
 
-        if (options_.mtp) {
+        if (has_dflash) {
+            dflash_weights_ =
+                DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
+        }
+
+        if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
@@ -65,23 +74,40 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
             } else {
-                // Qwen4 BPE IDs 0..32735 are ordered by merge frequency rank; append the 32 core
+                // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). 32,768 rows (64 MiB) stay comfortably L2-resident alongside
-                // MTP layer weights across all 3 drafts on the 96 MiB RTX 5090 L2, cutting draft
-                // head time ~40% while keeping target verification on the full 248,320-row lm_head.
+                // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
+                // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
+                int32_t draft_vocab_size = kDefaultDraftVocab;
+                if (has_dflash) {
+                    if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
+                        const int v = std::atoi(env);
+                        if (v == 32768 || v == 49152) draft_vocab_size = v;
+                    }
+                }
                 constexpr int32_t kSpecialBase  = 248044;
                 constexpr int32_t kSpecialCount = 32;
-                constexpr int32_t kBpeCount     = kDefaultDraftVocab - kSpecialCount;
-                vocab.resize(kDefaultDraftVocab);
-                for (int32_t i = 0; i < kBpeCount; ++i) vocab[std::size_t(i)] = i;
+                const int32_t bpe_count         = draft_vocab_size - kSpecialCount;
+                vocab.resize(std::size_t(draft_vocab_size));
+                for (int32_t i = 0; i < bpe_count; ++i) vocab[std::size_t(i)] = i;
                 for (int32_t i = 0; i < kSpecialCount; ++i) {
-                    vocab[std::size_t(kBpeCount + i)] = kSpecialBase + i;
+                    vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
             weights_.build_draft_head(vocab, stream_);
-            spdlog::info("MTP draft head: {} draft-vocabulary rows ({:.1f} MiB)", vocab.size(),
-                         double(vocab.size()) * dims::kHidden / double(1 << 20));
+            if (has_dflash) {
+                dflash_in_draft_vocab_.assign(dims::kVocab, 0);
+                for (int32_t id : vocab) {
+                    if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
+                }
+                dflash_supp_stamp_.assign(dims::kVocab, 0);
+                dflash_supp_epoch_ = 1;
+                dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
+                    sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
+            }
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
+                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+                         has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
         const int32_t eos =
@@ -91,6 +117,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         StateOptions sopt;
         sopt.max_context = options_.max_context;
         sopt.kv_format   = options_.kv;
+        sopt.has_mtp     = options_.mtp;
+        sopt.has_dflash  = has_dflash;
         state_           = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
@@ -98,6 +126,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wsopt.logit_rows = options_.logit_rows;
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
+        wsopt.has_dflash = has_dflash;
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -128,6 +157,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.cublas           = cublas_.get();
     ctx.bg_stream        = bg_stream_;
     ctx.aux_stream       = aux_stream_;
+    ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
@@ -160,6 +190,55 @@ void ModelRuntime::reset_sequence() {
     history_   = io::NgramHistory::start(eos);
     position_  = 0;
     last_rows_ = 0;
+    reset_dflash_supplement();
+}
+
+void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
+    if (dflash_in_draft_vocab_.empty()) return;
+    if (++dflash_supp_epoch_ == 0) {
+        std::fill(dflash_supp_stamp_.begin(), dflash_supp_stamp_.end(), 0u);
+        dflash_supp_epoch_ = 1;
+    }
+    dflash_supp_count_     = 0;
+    dflash_supp_write_pos_ = 0;
+    dflash_supp_dirty_     = true;
+    if (!seed_tokens.empty()) note_dflash_tokens(seed_tokens);
+}
+
+void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens) {
+    if (dflash_in_draft_vocab_.empty()) return;
+    const uint32_t ep = dflash_supp_epoch_;
+    for (const int32_t tok : tokens) {
+        if (tok < 0 || tok >= dims::kVocab) continue;
+        if (dflash_in_draft_vocab_[std::size_t(tok)]) continue;
+        if (dflash_supp_stamp_[std::size_t(tok)] == ep) continue;
+        if (dflash_supp_count_ < kernels::kDflashMaxSupplement) {
+            dflash_supp_ids_[std::size_t(dflash_supp_count_++)] = tok;
+        } else {
+            const int32_t old_tok = dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)];
+            dflash_supp_stamp_[std::size_t(old_tok)]               = 0u;
+            dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)]  = tok;
+            dflash_supp_write_pos_ = (dflash_supp_write_pos_ + 1) % kernels::kDflashMaxSupplement;
+        }
+        dflash_supp_stamp_[std::size_t(tok)] = ep;
+        dflash_supp_dirty_                   = true;
+    }
+}
+
+void ModelRuntime::sync_dflash_supplement(cudaStream_t s) {
+    if (!dflash_supp_dirty_ || dflash_in_draft_vocab_.empty() || !dflash_supp_stage_) return;
+    auto* stage = static_cast<int32_t*>(dflash_supp_stage_->data());
+    stage[0]    = dflash_supp_count_;
+    if (dflash_supp_count_ > 0) {
+        std::memcpy(stage + 4, dflash_supp_ids_.data(),
+                    sizeof(int32_t) * std::size_t(dflash_supp_count_));
+        CUDA_CHECK(cudaMemcpyAsync(ws().dflash_supp_ids, stage + 4,
+                                   sizeof(int32_t) * std::size_t(dflash_supp_count_),
+                                   cudaMemcpyHostToDevice, s));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(ws().dflash_supp_count, stage, sizeof(int32_t),
+                               cudaMemcpyHostToDevice, s));
+    dflash_supp_dirty_ = false;
 }
 
 uint32_t ModelRuntime::next_seq() {
@@ -173,6 +252,7 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     history_ = history_.advanced(tokens.data(), int(tokens.size()), eos);
     position_ += int32_t(tokens.size());
+    note_dflash_tokens(tokens);
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
@@ -181,6 +261,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     if (position_ + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
     }
+    note_dflash_tokens(tokens);
     std::size_t done = 0;
     while (done < tokens.size()) {
         int32_t T =
@@ -252,6 +333,9 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             forward_->mtp_layer_prefill(w.X, mio, stream_);
         }
     }
+    if (dflash_weights_.loaded()) {
+        forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     const int32_t eos =
@@ -313,6 +397,9 @@ std::string ModelRuntime::summary() const {
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");
+    if (dflash_weights_.loaded()) {
+        o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
     return o.str();
 }
 

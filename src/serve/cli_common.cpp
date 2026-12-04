@@ -63,9 +63,10 @@ KvCacheStorage parse_kv_storage(std::string_view value) {
 SpeculativeBackend parse_spec_backend(std::string_view value) {
     if (value == "auto") return SpeculativeBackend::Auto;
     if (value == "mtp") return SpeculativeBackend::Mtp;
+    if (value == "dflash") return SpeculativeBackend::DFlash;
     if (value == "lookup") return SpeculativeBackend::Lookup;
     if (value == "none") return SpeculativeBackend::None;
-    throw std::invalid_argument("invalid --spec (expected auto|mtp|lookup|none): " +
+    throw std::invalid_argument("invalid --spec (expected auto|mtp|dflash|lookup|none): " +
                                 std::string(value));
 }
 
@@ -86,6 +87,12 @@ std::uint32_t parse_u32(const char* text, const char* label) {
 bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options) {
     if (arg == "--model-dir" || arg == "--pack") {
         options.model_dir = value(arg == "--pack" ? "--pack" : "--model-dir");
+    } else if (arg == "--dflash-dir") {
+        options.dflash_dir = value("--dflash-dir");
+    } else if (arg == "--dflash-draft-head") {
+        options.dflash_use_draft_head = true;
+    } else if (arg == "--dflash-full-head") {
+        options.dflash_use_draft_head = false;
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--prefill-chunk") {
@@ -152,9 +159,11 @@ void validate_engine_options(const EngineOptions& options) {
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
+           "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
+           "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
-           "  --spec auto|mtp|lookup|none  speculative decoding source (default auto)\n"
+           "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"

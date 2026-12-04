@@ -74,16 +74,16 @@ void launch_fp8_a16_chunks(const Fp8Call& call) {
     }
 }
 
-// K-split BF16 MMA over sixteen-row CTAs (elementwise outputs only); T <= TileTokens.
+// K-split BF16 MMA over sixteen-row CTAs (elementwise and SwiGLU pair outputs); T <= TileTokens.
 template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule>
 void launch_fp8_ksplit(const Fp8Call& call) {
     using Traits = EpilogueTraits<Kind>;
-    static_assert(!Traits::kPair && output_row_group<typename Traits::Output>() == 1);
+    static_assert(output_row_group<typename Traits::Output>() == 1);
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
     CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
-                                                    typename Traits::Output, true>,
+                                                    typename Traits::Output, true, Traits::kPair>,
                           dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
                           call.scales, output, int(call.tokens)));
 }

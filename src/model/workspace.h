@@ -20,6 +20,7 @@ struct WorkspaceOptions {
   int32_t logit_rows = 16;     // rows of the FP32 logits buffer (>= 16)
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
+  bool has_dflash = false;     // allocate DFlash2 tap + block scratch
 };
 
 struct Workspace {
@@ -79,6 +80,32 @@ struct Workspace {
 
   // Head.
   float* logits = nullptr;  // [logit_rows][248320]
+
+  // DFlash2 (only populated when options.has_dflash is true).
+  int32_t dflash_max_ctx_rows = 0;        // min(max_tokens, kDflashRingCapacity)
+  __nv_bfloat16* dflash_feat = nullptr;   // [dflash_max_ctx_rows][10240]
+  __nv_bfloat16* dflash_ctx = nullptr;    // [dflash_max_ctx_rows][2048]
+  __nv_bfloat16* dflash_ctx_kv = nullptr; // [dflash_max_ctx_rows][512]
+  __nv_bfloat16* dflash_x = nullptr;      // [8][2048]
+  __nv_bfloat16* dflash_n = nullptr;      // [8][2048]
+  __nv_bfloat16* dflash_conv_proj = nullptr;  // [8][512]
+  __nv_bfloat16* dflash_conv_in = nullptr;    // [8][2048]
+  __nv_bfloat16* dflash_qkv = nullptr;        // [8][2560]
+  __nv_bfloat16* dflash_q = nullptr;          // [8][2048]
+  __nv_bfloat16* dflash_k = nullptr;          // [8][256]
+  __nv_bfloat16* dflash_v = nullptr;          // [8][256]
+  __nv_bfloat16* dflash_attn_out = nullptr;   // [8][2048]
+  __nv_bfloat16* dflash_sub_out = nullptr;    // [8][2048]
+  __nv_bfloat16* dflash_mlp_h = nullptr;      // [8][6144]
+  float* dflash_attn_ws = nullptr;            // split-K attention partials
+  unsigned long long* dflash_topk_ws = nullptr;  // 2-stage top-16 partials
+  float* dflash_topk_vals = nullptr;          // [7][16]
+  int32_t* dflash_topk_ids = nullptr;         // [7][16]
+  float* dflash_g = nullptr;                  // [7][256]
+  int32_t* dflash_frontier = nullptr;         // [1]
+  int32_t* dflash_supp_ids = nullptr;         // [512] out-of-draft-vocab recently-used token ids
+  int32_t* dflash_supp_count = nullptr;       // [1] active supplement count (<= 512)
+  float* dflash_supp_logits = nullptr;        // [7][512] supplement logits
 
   // Kernel scratch.
   void* linear_ws = nullptr;   std::size_t linear_ws_bytes = 0;

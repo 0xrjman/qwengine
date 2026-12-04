@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 #include "kernels/ple/ple.h"
@@ -58,6 +59,22 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
   }
   for (const auto& s : bf16_always)
     best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
+  if (o.has_dflash) {
+    const int32_t df_ctx = std::min(T, kernels::kDflashRingCapacity);
+    const LinearShape df_fp8[] = {
+        {2048, 10240, LinearEpilogue::StoreBf16, df_ctx},
+        {512, 2048, LinearEpilogue::StoreBf16, df_ctx},
+        {2560, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {12288, 2048, LinearEpilogue::SwiGlu, kernels::kDflashBlockSize},
+        {2048, 6144, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+    };
+    for (const auto& s : df_fp8) {
+      best = std::max(best, kernels::linear_fp8_workspace_bytes(s.n, s.k, s.rows));
+      if (o.dense_bf16) best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
+    }
+    best = std::max(best, kernels::linear_bf16_workspace_bytes(
+                              256, 2048, LinearEpilogue::StoreF32, kernels::kDflashDraftSlots));
+  }
   return best;
 }
 
@@ -124,6 +141,40 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.emb_n = c.take<__nv_bfloat16>(T * dims::kHidden);
 
   w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
+
+  if (o.has_dflash) {
+    const int32_t df_ctx = std::min(o.max_tokens, kernels::kDflashRingCapacity);
+    w.dflash_max_ctx_rows = df_ctx;
+    w.dflash_feat =
+        c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashNumTaps * kernels::kDflashHidden);
+    w.dflash_ctx = c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashHidden);
+    w.dflash_ctx_kv = c.take<__nv_bfloat16>(std::size_t(df_ctx) * 2 * kernels::kDflashKvDim);
+    constexpr std::size_t B = kernels::kDflashBlockSize;
+    constexpr std::size_t S = kernels::kDflashDraftSlots;
+    w.dflash_x = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_n = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_conv_proj = c.take<__nv_bfloat16>(B * 512);
+    w.dflash_conv_in = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_qkv =
+        c.take<__nv_bfloat16>(B * (kernels::kDflashHidden + 2 * kernels::kDflashKvDim));
+    w.dflash_q = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_k = c.take<__nv_bfloat16>(B * kernels::kDflashKvDim);
+    w.dflash_v = c.take<__nv_bfloat16>(B * kernels::kDflashKvDim);
+    w.dflash_attn_out = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_sub_out = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
+    w.dflash_mlp_h = c.take<__nv_bfloat16>(B * 6144);
+    w.dflash_attn_ws =
+        static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes()));
+    w.dflash_topk_ws =
+        static_cast<unsigned long long*>(c.bytes(kernels::dflash_topk_workspace_bytes()));
+    w.dflash_topk_vals = c.take<float>(S * kernels::kDflashSelectorTopK);
+    w.dflash_topk_ids = c.take<int32_t>(S * kernels::kDflashSelectorTopK);
+    w.dflash_g = c.take<float>(S * kernels::kDflashSelectorRank);
+    w.dflash_frontier = c.take<int32_t>(4);
+    w.dflash_supp_ids = c.take<int32_t>(kernels::kDflashMaxSupplement);
+    w.dflash_supp_count = c.take<int32_t>(4);
+    w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
+  }
 
   w.linear_ws_bytes = linear_ws_bytes(o);
   w.linear_ws = w.linear_ws_bytes ? c.bytes(w.linear_ws_bytes) : nullptr;

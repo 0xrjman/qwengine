@@ -2,6 +2,7 @@
 # forward composition, CUDA step graphs, and ModelRuntime.
 set(QWENGINE_MODEL_SOURCES
   config.cpp
+  dflash_weights.cpp
   forward.cpp
   runtime.cpp
   state.cpp

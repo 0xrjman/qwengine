@@ -70,6 +70,9 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     case 3: launch(std::integral_constant<int, 3>{}); break;
     case 4: launch(std::integral_constant<int, 4>{}); break;
     case 5: launch(std::integral_constant<int, 5>{}); break;
+    case 6: launch(std::integral_constant<int, 6>{}); break;
+    case 7: launch(std::integral_constant<int, 7>{}); break;
+    case 8: launch(std::integral_constant<int, 8>{}); break;
     default: launch(std::integral_constant<int, 0>{}); break;
     }
 }

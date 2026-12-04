@@ -25,7 +25,7 @@
 namespace qwengine::kernels::detail {
 
 template <class Geometry, int ActiveTokens, class Schedule, class Output,
-          bool MaskedColumns = false>
+          bool MaskedColumns = false, bool PairRows = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ksplit_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
@@ -63,6 +63,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
     const int gid          = lane >> 2;
     const int lid          = lane & 3;
     const int row0         = static_cast<int>(blockIdx.x) * kRowsPerCta;
+    const int srow0        = static_cast<int>(blockIdx.x) * (kRowsPerCta / 2);
+    constexpr int kHalfRows = Geometry::kOutputRows / 2;
+    const auto weight_row_of = [&](int r) {
+        if constexpr (PairRows) {
+            return (r < 8) ? (srow0 + r) : (kHalfRows + srow0 + (r - 8));
+        } else {
+            return row0 + r;
+        }
+    };
     const int live_columns = MaskedColumns ? columns : ActiveTokens;
 
     const auto stage_activation = [&](int stage, int group_k0) {
@@ -104,8 +113,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 const int swizzled_chunk = chunk ^ (row & 7);
                 auto* destination        = &code_shared[row][swizzled_chunk * 16];
                 const auto* source = weight_codes +
-                                     static_cast<std::int64_t>(row0 + row) * kHidden + group_k0 +
-                                     chunk * 16;
+                                     static_cast<std::int64_t>(weight_row_of(row)) * kHidden +
+                                     group_k0 + chunk * 16;
                 if constexpr (Schedule::kWeightCache == Fp8A16KSplitCache::Default) {
                     cp_async<16, Cache::ca>(destination, source);
                 } else if constexpr (Schedule::kWeightCache == Fp8A16KSplitCache::Streaming) {
@@ -240,7 +249,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
         unsigned lane_scale = 0;
         if (lid < 2) {
             lane_scale = static_cast<unsigned>(
-                reinterpret_cast<const std::uint16_t*>(row_scales)[row0 + gid + lid * 8]);
+                reinterpret_cast<const std::uint16_t*>(row_scales)[weight_row_of(gid + lid * 8)]);
         }
         const unsigned top_scale_bits    = __shfl_sync(kMask, lane_scale, lane & ~3);
         const unsigned bottom_scale_bits = __shfl_sync(kMask, lane_scale, (lane & ~3) + 1);
@@ -263,13 +272,23 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 sum.w += value.w;
             }
             const int token0 = token_mma * 8 + 2 * lid;
-            if (token0 < live_columns) {
-                output.store(row0 + gid, token0, sum.x * top_scale);
-                output.store(row0 + gid + 8, token0, sum.z * bottom_scale);
-            }
-            if (token0 + 1 < live_columns) {
-                output.store(row0 + gid, token0 + 1, sum.y * top_scale);
-                output.store(row0 + gid + 8, token0 + 1, sum.w * bottom_scale);
+            if constexpr (PairRows) {
+                if (token0 < live_columns) {
+                    output.store_pair(srow0 + gid, token0, sum.x * top_scale, sum.z * bottom_scale);
+                }
+                if (token0 + 1 < live_columns) {
+                    output.store_pair(srow0 + gid, token0 + 1, sum.y * top_scale,
+                                      sum.w * bottom_scale);
+                }
+            } else {
+                if (token0 < live_columns) {
+                    output.store(row0 + gid, token0, sum.x * top_scale);
+                    output.store(row0 + gid + 8, token0, sum.z * bottom_scale);
+                }
+                if (token0 + 1 < live_columns) {
+                    output.store(row0 + gid, token0 + 1, sum.y * top_scale);
+                    output.store(row0 + gid + 8, token0 + 1, sum.w * bottom_scale);
+                }
             }
         }
     }

@@ -3,6 +3,7 @@
 // Persistent per-sequence device state: GDN recurrent/conv state and verify records, the QSA
 // paged KV caches and indexer state (12 main layers + the MTP layer), and the PLE conv state.
 #include "core/arena.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/qsa/qsa.h"
 
@@ -23,6 +24,8 @@ inline constexpr int32_t kMtpCache = 10;
 struct StateOptions {
   int32_t max_context = 131072;  // tokens (rounded up to whole 64-token pages)
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
+  bool has_mtp = true;
+  bool has_dflash = false;
 };
 
 struct QsaLayerState {
@@ -73,17 +76,27 @@ class ModelState {
   // PLE conv state bf16 [9][10240] (oldest first).
   [[nodiscard]] __nv_bfloat16* ple_conv_state() const noexcept { return ple_state_; }
 
+  // DFlash2 sliding-window KV ring buffers (BF16 [ring_cap][256] per layer).
+  [[nodiscard]] bool has_dflash() const noexcept { return options_.has_dflash; }
+  [[nodiscard]] __nv_bfloat16* dflash_k_ring(int32_t layer) const {
+    return dflash_k_.at(std::size_t(layer));
+  }
+  [[nodiscard]] __nv_bfloat16* dflash_v_ring(int32_t layer) const {
+    return dflash_v_.at(std::size_t(layer));
+  }
+
   // Raw device regions for session snapshots: (pointer, bytes) of everything that is not
-  // position-addressed (GDN state image, PLE state, indexer rings).
+  // position-addressed (GDN state image, PLE state, indexer rings, DFlash2 KV ring).
   struct Region {
     void* data;
     std::size_t bytes;
   };
-  [[nodiscard]] std::array<Region, 3 + kQsaCaches> snapshot_regions() const;
+  [[nodiscard]] std::vector<Region> snapshot_regions() const;
 
  private:
   StateOptions options_;
   int32_t capacity_ = 0;
+  int32_t num_qsa_caches_ = kQsaCaches;
   DeviceBuffer buffer_;  // when the state owns its memory
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
@@ -92,6 +105,10 @@ class ModelState {
   kernels::GdnStepControl* gdn_control_ = nullptr;
   std::array<QsaLayerState, kQsaCaches> qsa_{};
   __nv_bfloat16* ple_state_ = nullptr;
+  std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_k_{};
+  std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_v_{};
+  unsigned char* dflash_ring_base_ = nullptr;
+  std::size_t dflash_ring_bytes_ = 0;
   std::size_t gdn_pool_bytes_ = 0;
 };
 

@@ -43,6 +43,7 @@ enum class KvCacheStorage : std::uint8_t {
 enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
+    DFlash,
     Lookup,
     Auto,
 };
@@ -53,6 +54,8 @@ enum class SpeculativeBackend : std::uint8_t {
         return "none";
     case SpeculativeBackend::Mtp:
         return "mtp";
+    case SpeculativeBackend::DFlash:
+        return "dflash";
     case SpeculativeBackend::Lookup:
         return "lookup";
     case SpeculativeBackend::Auto:
@@ -70,6 +73,10 @@ struct SpeculativeOptions {
 
 struct EngineOptions {
     std::filesystem::path model_dir;
+    // Optional DFlash2 block-diffusion draft checkpoint directory.
+    // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
+    std::filesystem::path dflash_dir;
+    bool dflash_use_draft_head = true;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;

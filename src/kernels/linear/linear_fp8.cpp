@@ -16,16 +16,25 @@ namespace {
 
 using detail::Fp8ShapeEntry;
 
-const std::array kShapes{&detail::kFp8N12288K2048, &detail::kFp8N9216K2048,
-                         &detail::kFp8N2048K4096,  &detail::kFp8N1024K2048,
-                         &detail::kFp8N2048K512,   &detail::kFp8N256K8192,
-                         &detail::kFp8N8192K256,   &detail::kFp8N8192K2048,
-                         &detail::kFp8N2048K2048,  &detail::kFp8N248320K2048,
-                         &detail::kFp8N32768K2048, &detail::kFp8N49152K2048};
+const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048,
+                         &detail::kFp8N2048K4096,        &detail::kFp8N1024K2048,
+                         &detail::kFp8N2048K512,         &detail::kFp8N256K8192,
+                         &detail::kFp8N8192K256,         &detail::kFp8N8192K2048,
+                         &detail::kFp8N2048K2048,        &detail::kFp8N248320K2048,
+                         &detail::kFp8N32768K2048,       &detail::kFp8N49152K2048,
+                         &detail::kFp8N512K2048,         &detail::kFp8N2560K2048,
+                         &detail::kFp8N12288K2048SwiGlu, &detail::kFp8N2048K6144,
+                         &detail::kFp8N2048K10240};
 
 const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k) {
     for (const auto* shape : kShapes)
         if (shape->n == n && shape->k == k) return shape;
+    return nullptr;
+}
+
+const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {
+    for (const auto* shape : kShapes)
+        if (shape->n == n && shape->k == k && shape->epilogue == epilogue) return shape;
     return nullptr;
 }
 
@@ -58,8 +67,7 @@ const char* linear_epilogue_name(LinearEpilogue epilogue) {
 }
 
 bool linear_fp8_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {
-    const auto* shape = find_shape(n, k);
-    return shape != nullptr && shape->epilogue == epilogue;
+    return find_shape(n, k, epilogue) != nullptr;
 }
 
 std::int32_t linear_fp8_a8_min_tokens(std::int32_t n, std::int32_t k) {
@@ -79,13 +87,15 @@ std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int3
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
                 const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
                 cudaStream_t stream, Fp8LinearPath path) {
-    const auto& shape = require_shape(weight.n, weight.k);
-    if (shape.epilogue != epilogue.kind) {
+    const auto* shape_ptr = find_shape(weight.n, weight.k, epilogue.kind);
+    if (shape_ptr == nullptr) {
+        const auto& any = require_shape(weight.n, weight.k);
         throw std::invalid_argument(std::string("linear_fp8: N=") + std::to_string(weight.n) +
                                     " K=" + std::to_string(weight.k) + " is registered with " +
-                                    linear_epilogue_name(shape.epilogue) + ", not " +
+                                    linear_epilogue_name(any.epilogue) + ", not " +
                                     linear_epilogue_name(epilogue.kind));
     }
+    const auto& shape = *shape_ptr;
     if (tokens <= 0) throw std::invalid_argument("linear_fp8: tokens must be positive");
     if (x == nullptr || weight.codes == nullptr || weight.scales == nullptr) {
         throw std::invalid_argument("linear_fp8: null input or weight");

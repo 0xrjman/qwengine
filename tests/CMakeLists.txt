@@ -25,3 +25,12 @@ target_link_libraries(test_text_and_spec PRIVATE
   qwengine_speculation
   qwengine_serve_protocol)
 add_test(NAME text_and_spec COMMAND test_text_and_spec)
+
+add_executable(test_dflash2 test_dflash2.cu)
+qwengine_internal_includes(test_dflash2)
+target_link_libraries(test_dflash2 PRIVATE
+  qwengine_kernels_dflash
+  qwengine_kernels_linear
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME dflash2 COMMAND test_dflash2)
