@@ -54,39 +54,31 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
   const int j = threadIdx.x;
   if (j < T) scratch->alignment_ids[j] = j < A ? in->tokens[j + 1] : out->anchor;
   if (j < 4) scratch->ar_positions[j] = in->positions[0] + A + 1 + j;
+  if (j == 0) scratch->bridge_pos = in->positions[0] + A;
 }
 
-__global__ void select_accepted_kernel(const float* src, StepOutDev* out, float* dst,
-                                       StepScratch* scratch, StepDraftDists* dists) {
+__global__ void select_hidden_kernel(const float* src, const StepOutDev* out, float* dst) {
   const int32_t A = out->accepted;
   const float4* s = reinterpret_cast<const float4*>(src + std::size_t(A) * dims::kStreamHidden);
   float4* d = reinterpret_cast<float4*>(dst);
   for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < dims::kStreamHidden / 4;
        i += blockDim.x * gridDim.x)
     d[i] = s[i];
-  if (blockIdx.x != 0) return;
-  constexpr int kWords = int(sizeof(kernels::DraftDistribution) / sizeof(int32_t));
-  if (int(threadIdx.x) < kWords)
-    reinterpret_cast<int32_t*>(&dists->next[0])[threadIdx.x] =
-        reinterpret_cast<const int32_t*>(&dists->bridge[A])[threadIdx.x];
-  if (threadIdx.x == 0) {
-    const int32_t tok = scratch->mtp_token[A];
-    out->mtp_drafts[0] = tok;
-    scratch->ar_token[0] = tok;
-  }
 }
 
 __global__ void ar_advance_kernel(const float* src, float* dst, StepOutDev* out,
-                                  StepScratch* scratch, int32_t i) {
-  const float4* s = reinterpret_cast<const float4*>(src);
-  float4* d = reinterpret_cast<float4*>(dst);
-  for (int t = threadIdx.x + blockIdx.x * blockDim.x; t < dims::kStreamHidden / 4;
-       t += blockDim.x * gridDim.x)
-    d[t] = s[t];
+                                  StepScratch* scratch, int32_t slot) {
+  if (dst != nullptr && src != nullptr) {
+    const float4* s = reinterpret_cast<const float4*>(src);
+    float4* d = reinterpret_cast<float4*>(dst);
+    for (int t = threadIdx.x + blockIdx.x * blockDim.x; t < dims::kStreamHidden / 4;
+         t += blockDim.x * gridDim.x)
+      d[t] = s[t];
+  }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     const int32_t tok = scratch->mtp_token[0];
-    out->mtp_drafts[i + 1] = tok;
-    scratch->ar_token[i + 1] = tok;
+    out->mtp_drafts[slot] = tok;
+    scratch->ar_token[slot] = tok;
   }
 }
 
@@ -291,15 +283,16 @@ void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void step_select_accepted(const float* src, StepOutDev* out, float* dst, StepScratch* scratch,
-                          StepDraftDists* dists, cudaStream_t s) {
-  select_accepted_kernel<<<dims::kStreamHidden / (4 * 256), 256, 0, s>>>(src, out, dst, scratch, dists);
+void step_select_hidden(const float* src, const StepOutDev* out, float* dst, cudaStream_t s) {
+  select_hidden_kernel<<<dims::kStreamHidden / (4 * 256), 256, 0, s>>>(src, out, dst);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
-                     int32_t i, cudaStream_t s) {
-  ar_advance_kernel<<<dims::kStreamHidden / (4 * 256), 256, 0, s>>>(src, dst, out, scratch, i);
+                     int32_t slot, cudaStream_t s) {
+  const int blocks = (dst != nullptr && src != nullptr) ? dims::kStreamHidden / (4 * 256) : 1;
+  const int threads = (dst != nullptr && src != nullptr) ? 256 : 32;
+  ar_advance_kernel<<<blocks, threads, 0, s>>>(src, dst, out, scratch, slot);
   CUDA_CHECK(cudaGetLastError());
 }
 

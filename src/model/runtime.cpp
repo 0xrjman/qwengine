@@ -18,7 +18,7 @@
 namespace qwengine::model {
 namespace {
 
-constexpr int32_t kDraftVocab = 32768;
+constexpr int32_t kDefaultDraftVocab = 49152;
 
 }  // namespace
 
@@ -57,16 +57,30 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
-            if (!ec && bytes == kDraftVocab * sizeof(int32_t)) {
-                std::vector<int32_t> vocab(kDraftVocab);
+            std::vector<int32_t> vocab;
+            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+                vocab.resize(bytes / sizeof(int32_t));
                 std::ifstream in(vocab_path, std::ios::binary);
                 if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
-                weights_.build_draft_head(vocab, stream_);
-                spdlog::info("MTP draft head: {} draft-vocabulary rows ({:.1f} MiB)", kDraftVocab,
-                             double(kDraftVocab) * dims::kHidden / double(1 << 20));
+            } else {
+                // Qwen4 BPE IDs 0..49119 are ordered by merge frequency rank; append the 32 core
+                // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
+                // <tool_call>, etc.). 49,152 rows (96 MiB) fit the RTX 5090 L2 while keeping ~95.4%
+                // token coverage; target verification always runs the full 248,320-row lm_head.
+                constexpr int32_t kSpecialBase  = 248044;
+                constexpr int32_t kSpecialCount = 32;
+                constexpr int32_t kBpeCount     = kDefaultDraftVocab - kSpecialCount;
+                vocab.resize(kDefaultDraftVocab);
+                for (int32_t i = 0; i < kBpeCount; ++i) vocab[std::size_t(i)] = i;
+                for (int32_t i = 0; i < kSpecialCount; ++i) {
+                    vocab[std::size_t(kBpeCount + i)] = kSpecialBase + i;
+                }
             }
+            weights_.build_draft_head(vocab, stream_);
+            spdlog::info("MTP draft head: {} draft-vocabulary rows ({:.1f} MiB)", vocab.size(),
+                         double(vocab.size()) * dims::kHidden / double(1 << 20));
         }
 
         const int32_t eos =

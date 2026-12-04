@@ -53,5 +53,6 @@ extern const Fp8ShapeEntry kFp8N8192K2048;
 extern const Fp8ShapeEntry kFp8N2048K2048;
 extern const Fp8ShapeEntry kFp8N248320K2048;
 extern const Fp8ShapeEntry kFp8N32768K2048;  // MTP draft head (draft-vocabulary lm_head rows)
+extern const Fp8ShapeEntry kFp8N49152K2048;
 
 } // namespace qwengine::kernels::detail
