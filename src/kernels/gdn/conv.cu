@@ -33,7 +33,8 @@ void require_pool(const GdnStatePool& pool, std::int32_t layer, const GdnStepCon
     require(aligned(control, 16), op, "invalid control pointer");
 }
 
-constexpr int kThreads = 256;
+constexpr int kThreads       = 256;
+constexpr int kDecodeThreads = 64;
 
 } // namespace
 
@@ -43,8 +44,9 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     constexpr const char* kOp = "gdn_conv_decode";
     require_common(qkvz, conv_w, conv_out, kOp);
     require_pool(pool, layer, control, kOp);
-    CUDA_CHECK(pdl_launch(gdn::conv_decode_kernel, dim3(gdn_dims::kConvChannels / kThreads),
-                          dim3(kThreads), 0, stream, qkvz, conv_w, pool.conv, layer, control, conv_out));
+    CUDA_CHECK(pdl_launch(gdn::conv_decode_kernel, dim3(gdn_dims::kConvChannels / kDecodeThreads),
+                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, control,
+                          conv_out));
 }
 
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
