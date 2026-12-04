@@ -6,15 +6,15 @@ namespace qwengine::kernels::detail {
 namespace {
 using Geometry       = Fp8Geometry<8192, 256>;
 constexpr auto kKind = LinearEpilogue::GrMix;
-// K = 256 = 2 phases of 128; each warp owns whole 4-row groups.
-using Gemv = Fp8GemvSchedule<4, 4, 4, 1, Fp8CodeCache::Default, 2, 2>;
-using C2   = Fp8SimtSchedule<4, 4, 4, 2, 1, Fp8SimtActivationAccess::TokenPacked,
+// K = 256 = 1 single phase of 256 (8 values per lane); each warp owns one 4-row group.
+using Gemv = Fp8GemvSchedule<4, 4, 8, 1, Fp8CodeCache::Default, 1, 2>;
+using C2   = Fp8SimtSchedule<4, 4, 8, 2, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
+using C4   = Fp8SimtSchedule<4, 4, 8, 4, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
+using C8   = Fp8SimtSchedule<8, 8, 8, 8, 1, Fp8SimtActivationAccess::SharedPhase,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C4   = Fp8SimtSchedule<4, 4, 4, 4, 1, Fp8SimtActivationAccess::TokenPacked,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C8   = Fp8SimtSchedule<8, 8, 4, 8, 1, Fp8SimtActivationAccess::SharedPhase,
-                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-using C16  = Fp8SimtSchedule<8, 8, 4, 16, 1, Fp8SimtActivationAccess::SharedPhase,
+using C16  = Fp8SimtSchedule<8, 8, 8, 16, 1, Fp8SimtActivationAccess::SharedPhase,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
 
 Fp8LaunchFn select_a16(std::int32_t tokens) {

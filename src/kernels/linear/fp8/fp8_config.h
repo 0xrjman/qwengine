@@ -22,6 +22,7 @@ struct Fp8Geometry {
 enum class Fp8CodeCache : std::uint8_t {
     Default,
     Streaming,
+    EvictFirst,
 };
 
 enum class Fp8SimtActivationAccess : std::uint8_t {

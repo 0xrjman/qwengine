@@ -113,8 +113,11 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             const std::uint8_t* row = weight_codes +
                                       static_cast<std::int64_t>(weight_row) * Geometry::kInputRows +
                                       value_begin;
+            constexpr auto kPinnedCache = Schedule::kCodeCache == Fp8CodeCache::EvictFirst
+                                              ? Fp8CodeCache::EvictFirst
+                                              : Fp8CodeCache::Streaming;
             codes[local_row] =
-                pinned ? load_fp8_codes<Fp8CodeCache::Streaming, Schedule::kValuesPerLane>(row)
+                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row)
                        : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row);
         }
     };

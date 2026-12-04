@@ -116,10 +116,12 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 });
             }
 
-            // Attention GR read
-            us["03_attn_gr_x40"] += timer.measure_us(s, [&] {
+            // Attention GR read (split into gr_norm_down vs gr_up)
+            us["03a_attn_gr_down_x40"] += timer.measure_us(s, [&] {
                 k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
                                 L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+            });
+            us["03b_attn_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
             });
 
@@ -150,8 +152,10 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             } else {
                 const GdnWeights& gw = L.gdn;
                 const int32_t gi = dims::gdn_index(l);
-                us["04_gdn_qkvz_ab_x30"] += timer.measure_us(s, [&] {
+                us["04a_gdn_qkvz_x30"] += timer.measure_us(s, [&] {
                     dense_fp8(ws.mix, gw.qkvz, k::linear_store_bf16(ws.qkvz));
+                });
+                us["04b_gdn_ab_x30"] += timer.measure_us(s, [&] {
                     dense_bf16(ws.mix, gw.ab, k::linear_store_f32(ws.ab));
                 });
                 us["05_gdn_conv_rec_norm_x30"] += timer.measure_us(s, [&] {
@@ -171,16 +175,20 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 });
             }
 
-            // MLP GR read
-            us["10_mlp_gr_x40"] += timer.measure_us(s, [&] {
+            // MLP GR read (split into gr_norm_down vs gr_up)
+            us["10a_mlp_gr_down_x40"] += timer.measure_us(s, [&] {
                 k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
                                 L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+            });
+            us["10b_mlp_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
             });
 
             // MoE breakdown
-            us["11_moe_router_x40"] += timer.measure_us(s, [&] {
+            us["11a_router_gemv_x40"] += timer.measure_us(s, [&] {
                 dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
+            });
+            us["11b_moe_route_x40"] += timer.measure_us(s, [&] {
                 k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
             });
             us["12_moe_shared_x40"] += timer.measure_us(s, [&] {
@@ -205,7 +213,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
         });
         if (wts.draft_head().codes) {
             us["17_draft_head_x3"] += timer.measure_us(s, [&] {
-                fwd.draft_head(ws.mix, T, ws.logits, s);
+                fwd.draft_head(ws.mix, 1, ws.logits, s);
                 fwd.draft_head(ws.mix, 1, ws.logits, s);
                 fwd.draft_head(ws.mix, 1, ws.logits, s);
             });
@@ -279,8 +287,8 @@ int main(int argc, char** argv) {
         // 1. Measure actual CUDA-graphed T=1 and T=4 wall-clock step time
         auto r0 = runner.first_token(ctx_pos);
         int32_t anchor = r0.licensed[0];
-        // Warmup graphs
-        for (int i = 0; i < 5; ++i) {
+        // Warmup graphs so GPU settles at steady-state P0 clocks
+        for (int i = 0; i < 30; ++i) {
             auto r = runner.step(anchor, {}, false);
             anchor = r.licensed[r.count - 1];
         }

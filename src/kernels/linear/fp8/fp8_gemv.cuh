@@ -11,6 +11,7 @@
 // owning BF16 row multiplier. Output owns the physical row mapping so fused projections reuse the
 // same weight/decode mainloop without materializing a packed parent output.
 
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -68,6 +69,29 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
         return result;
     } else if constexpr (Cache == Fp8CodeCache::Default) {
         return load_vec<Fp8CodePack<Values>>(pointer);
+    } else if constexpr (Cache == Fp8CodeCache::EvictFirst && l2::hinted<l2::Evict::first>) {
+        const std::uint64_t pol = l2::policy<l2::Evict::first>();
+        if constexpr (Values == 4) {
+            Fp8CodePack<Values> result;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n"
+                         : "=r"(result.words[0])
+                         : "l"(pointer), "l"(pol));
+            return result;
+        } else if constexpr (Values == 8) {
+            Fp8CodePack<Values> result;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1])
+                         : "l"(pointer), "l"(pol));
+            return result;
+        } else {
+            Fp8CodePack<Values> result;
+            asm volatile(
+                "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+                : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
+                  "=r"(result.words[3])
+                : "l"(pointer), "l"(pol));
+            return result;
+        }
     } else if constexpr (Values == 4) {
         Fp8CodePack<Values> result;
         asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
@@ -162,8 +186,11 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             const std::uint8_t* row = weight_codes +
                                       static_cast<std::int64_t>(weight_row) * Geometry::kInputRows +
                                       value_begin;
+            constexpr auto kPinnedCache = Schedule::kCodeCache == Fp8CodeCache::EvictFirst
+                                              ? Fp8CodeCache::EvictFirst
+                                              : Fp8CodeCache::Streaming;
             codes[local_row] =
-                pinned ? load_fp8_codes<Fp8CodeCache::Streaming, Schedule::kValuesPerLane>(row)
+                pinned ? load_fp8_codes<kPinnedCache, Schedule::kValuesPerLane>(row)
                        : load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(row);
         }
     };
