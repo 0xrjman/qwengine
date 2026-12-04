@@ -57,10 +57,21 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     require_pool(pool, layer, control, kOp);
     require(aligned(records.conv, 4), kOp, "invalid conv record");
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
-    const dim3 grid(gdn_dims::kConvChannels / gdn::kConvChannelTile);
-    const dim3 block(gdn::kConvChannelTile, static_cast<unsigned>(tokens));
-    CUDA_CHECK(pdl_launch(gdn::conv_record_kernel, grid, block, 0, stream, qkvz, conv_w, pool.conv,
-                          layer, control, records.conv, conv_out));
+    const dim3 grid(gdn_dims::kConvChannels / kDecodeThreads);
+    const dim3 block(kDecodeThreads);
+    auto launch = [&](auto tag) {
+        constexpr int ExactT = decltype(tag)::value;
+        CUDA_CHECK(pdl_launch(gdn::conv_record_kernel<ExactT>, grid, block, 0, stream, qkvz, conv_w,
+                              pool.conv, layer, control, records.conv, conv_out, tokens));
+    };
+    switch (tokens) {
+    case 1: launch(std::integral_constant<int, 1>{}); break;
+    case 2: launch(std::integral_constant<int, 2>{}); break;
+    case 3: launch(std::integral_constant<int, 3>{}); break;
+    case 4: launch(std::integral_constant<int, 4>{}); break;
+    case 5: launch(std::integral_constant<int, 5>{}); break;
+    default: launch(std::integral_constant<int, 0>{}); break;
+    }
 }
 
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,

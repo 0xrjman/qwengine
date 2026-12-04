@@ -69,38 +69,54 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     history[2 * kConvC + c] = x0;
 }
 
-// T <= 16 verify columns from the selected slot's history; no state write. Each CTA owns one
-// 32-channel tile for every column (threadIdx.y = column). Column t's raw input is recorded.
-// Programmatic dependent: weights and read-only conv history load before pdl_wait().
+// T <= 16 verify columns from the selected slot's history; no state write. Zero-smem, zero-barrier
+// 1-thread-per-channel form: loads conv weight and 3 history taps once before pdl_wait(), then
+// streams T tokens through registers (4x less weight traffic, 2.5x fewer x loads vs 2D CTA).
+template <int ExactT = 0>
 __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    const __nv_bfloat16* __restrict__ conv_states,
                                    std::int32_t layer, const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ conv_record,
-                                   __nv_bfloat16* __restrict__ out) {
-    __shared__ __nv_bfloat16 history[3][kConvChannelTile];
-
+                                   __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
     pdl_trigger();
-    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x);
-    const std::int32_t t    = static_cast<std::int32_t>(threadIdx.y);
-    const std::int64_t c    = static_cast<std::int64_t>(blockIdx.x) * kConvChannelTile + lane;
-    const float4 w          = conv_weight(weight, c);
-    if (t == 0) {
-        const __nv_bfloat16* init = conv_states +
-                                    conv_history_offset(pdl_load_settled(&control->source_slot), layer);
-        for (std::int32_t s = 0; s < 3; ++s) { history[s][lane] = ld_bf16_cg(init + s * kConvC + c); }
-    }
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (c >= kConvC) { return; }
+    const float4 w            = conv_weight(weight, c);
+    const __nv_bfloat16* init = conv_states +
+                                conv_history_offset(pdl_load_settled(&control->source_slot), layer);
+    __nv_bfloat16 s0 = ld_bf16_cg(init + c);
+    __nv_bfloat16 s1 = ld_bf16_cg(init + kConvC + c);
+    __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * kConvC + c);
     pdl_wait();
-    __syncthreads();
     const __nv_bfloat16* xs = pdl_coherent(x);
-
-    const auto tap = [&](std::int32_t pos) {
-        return pos < 0 ? history[pos + 3][lane] : xs[static_cast<std::int64_t>(pos) * kXLd + c];
-    };
-    const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * kXLd + c];
-    out[static_cast<std::int64_t>(t) * kConvC + c] =
-        __float2bfloat16_rn(conv4_silu(w, tap(t - 3), tap(t - 2), tap(t - 1), x3));
-    conv_record[(static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth + t) * kConvC + c] = x3;
+    __nv_bfloat16* rec_base =
+        conv_record + static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * kConvC + c;
+    if constexpr (ExactT > 0) {
+        __nv_bfloat16 xv[ExactT];
+#pragma unroll
+        for (int t = 0; t < ExactT; ++t) { xv[t] = xs[static_cast<std::int64_t>(t) * kXLd + c]; }
+#pragma unroll
+        for (int t = 0; t < ExactT; ++t) {
+            const __nv_bfloat16 x3 = xv[t];
+            out[static_cast<std::int64_t>(t) * kConvC + c] =
+                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
+            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
+            s0                                              = s1;
+            s1                                              = s2;
+            s2                                              = x3;
+        }
+    } else {
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * kXLd + c];
+            out[static_cast<std::int64_t>(t) * kConvC + c] =
+                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
+            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
+            s0                                              = s1;
+            s1                                              = s2;
+            s2                                              = x3;
+        }
+    }
 }
 
 // Prefill: one thread per (token, channel pair).
