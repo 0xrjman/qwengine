@@ -46,6 +46,9 @@ struct alignas(16) StepScratch {
   int32_t ar_positions[4];
   int32_t ar_token[4];
   int32_t bridge_pos;                     // in->positions[0] + out->accepted
+  int32_t accept_done;                    // fused greedy verify column barrier (reset to 0)
+  int32_t argmax_done[kStepMaxTokens];    // fused greedy argmax CTA barrier (reset to 0)
+  unsigned long long argmax_key[kStepMaxTokens];  // fused greedy argmax winning key (reset to 0)
 };
 
 // Device-resident distributions the MTP drafts were drawn from. next[i] belongs to
@@ -76,13 +79,39 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
                          StepScratch* scratch, cudaStream_t s);
 
-// dst[0] = src[A] for an FP32 [T][10240] stream tensor (A = out->accepted).
+// dst[0] = src[A] for an FP32 [T][8192] stream tensor (A = out->accepted).
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, cudaStream_t s);
+
+// Select accepted row A of MTP QSA state (X_mtp -> x_ar, plus q/qkv/q_idx/inj row A -> row 0)
+// so MTP indexer_score_topk, qsa_attention, and w.o run at T = 1 instead of T = 4.
+void step_select_mtp_qsa(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx, float* inj,
+                         const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s);
 
 // Record MTP draft slot `slot` (0..kMtpDrafts-1): out->mtp_drafts[slot] = scratch->ar_token[slot] =
 // scratch->mtp_token[0]. When dst != nullptr and src != nullptr, also copies src row 0 -> dst.
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      int32_t slot, cudaStream_t s);
+
+// Fused raw-greedy (temperature <= 0, no penalties) T=1 argmax + finish_single (+ optional MTP
+// transition) in one vectorized float4 launch (replaces 2-launch sample + finish_single + mtp_trans).
+void step_greedy_decode_1(const float* logits, int32_t vocab, const StepInDev* in, StepOutDev* out,
+                          StepScratch* scratch, const kernels::SamplingConfig* config,
+                          bool do_mtp_transition, cudaStream_t s);
+
+// Fused raw-greedy verify argmax + greedy accept + length + GDN commit (+ optional MTP transition)
+// in one vectorized float4 launch (replaces memset + argmax + memcpy + 2-launch accept + commit + trans).
+void step_greedy_verify_accept(const float* logits, int32_t T, int32_t vocab, const StepInDev* in,
+                               StepOutDev* out, StepScratch* scratch,
+                               kernels::GdnStepControl* gdn_control,
+                               const kernels::SamplingConfig* config, bool do_mtp_transition,
+                               cudaStream_t s);
+
+// Fused raw-greedy draft argmax + optional hidden copy (src -> dst) + ar_advance in one launch
+// (replaces 2-launch sample_drafts + step_ar_advance).
+void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t* id_map,
+                               const float* src_hidden, float* dst_hidden, StepOutDev* out,
+                               StepScratch* scratch, kernels::DraftDistribution* dist,
+                               int32_t slot, cudaStream_t s);
 
 // Draft head construction: dst row i = src row vocab[i] (FP8 codes of k bytes + BF16 scale).
 void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, const int32_t* vocab,

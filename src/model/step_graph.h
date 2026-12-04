@@ -58,15 +58,18 @@ class StepRunner {
 
  private:
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
-  void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s);
+  void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
+  void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,
+                         const float* src_hidden, float* dst_hidden, cudaStream_t s);
   StepResult finish(double seconds, bool draft);
 
   ModelRuntime& rt_;
   bool use_graphs_;
   bool mtp_;
   bool logit_diagnostics_;
+  bool raw_greedy_ = true;
   DeviceBuffer dev_;
   MappedHostBuffer host_;  // StepInDev, then StepOutDev
   StepInDev* in_dev_ = nullptr;

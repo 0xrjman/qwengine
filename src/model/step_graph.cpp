@@ -68,6 +68,13 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
+    const bool next_raw_greedy =
+        !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
+        config.frequency_penalty == 0.0f;
+    if (next_raw_greedy != raw_greedy_) {
+        raw_greedy_ = next_raw_greedy;
+        reset_graphs();
+    }
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
     cudaStream_t s      = rt_.stream();
@@ -81,11 +88,11 @@ void StepRunner::reset_graphs() {
     for (auto& g : graphs_) g.reset();
 }
 
-void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s) {
+void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done) {
     Forward& fwd        = rt_.forward();
     Workspace& ws       = rt_.ws();
     const MtpWeights& m = rt_.weights().mtp();
-    step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
+    if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
     StepIo bio;
     bio.T         = T;
     bio.tokens    = scratch_->alignment_ids;
@@ -94,19 +101,17 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s) {
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
-        draft_tokens(1, &scratch_->bridge_pos, 0, &dists_->next[0], s);
-        step_ar_advance(ws.X_mtp, x_ar_, out_dev_, scratch_, 0, s);
+        draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], ws.X_mtp, x_ar_, s);
     } else {
-        fwd.mtp_layer_attn(x_src, bio, s);
-        step_select_hidden(ws.X_mtp, out_dev_, x_ar_, s);
+        fwd.mtp_layer_kv_prep(x_src, bio, s);
+        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_, x_ar_, s);
         StepIo mio1;
         mio1.T         = 1;
         mio1.positions = &scratch_->bridge_pos;
         mio1.pass      = Pass::Decode;
-        fwd.mtp_layer_mlp(x_ar_, mio1, s);
+        fwd.mtp_layer_finish_single(x_ar_, mio1, s);
         fwd.final_mixer(m.mixer, x_ar_, 1, ws.mix, s);
-        draft_tokens(1, &scratch_->bridge_pos, 0, &dists_->next[0], s);
-        step_ar_advance(nullptr, nullptr, out_dev_, scratch_, 0, s);
+        draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], nullptr, nullptr, s);
     }
     for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
         StepIo aio;
@@ -116,10 +121,9 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s) {
         aio.pass      = Pass::Decode;
         fwd.mtp_layer(x_ar_, aio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
-        draft_tokens(1, &scratch_->ar_positions[i], i + 1, &dists_->next[i + 1], s);
         const bool need_hidden = (i + 2 < kMtpDrafts);
-        step_ar_advance(need_hidden ? ws.X_mtp : nullptr, need_hidden ? x_ar_ : nullptr, out_dev_,
-                        scratch_, i + 1, s);
+        draft_and_advance(&scratch_->ar_positions[i], i + 1, &dists_->next[i + 1],
+                          need_hidden ? ws.X_mtp : nullptr, need_hidden ? x_ar_ : nullptr, s);
     }
 }
 
@@ -140,6 +144,28 @@ void StepRunner::draft_tokens(int32_t rows, const int32_t* positions, int32_t ov
                      scratch_->mtp_token, dist, ws.sample_ws, ws.sample_ws_bytes, s);
 }
 
+void StepRunner::draft_and_advance(const int32_t* position, int32_t slot,
+                                   k::DraftDistribution* dist, const float* src_hidden,
+                                   float* dst_hidden, cudaStream_t s) {
+    if (!raw_greedy_) {
+        draft_tokens(1, position, slot, dist, s);
+        step_ar_advance(src_hidden, dst_hidden, out_dev_, scratch_, slot, s);
+        return;
+    }
+    Forward& fwd          = rt_.forward();
+    Workspace& ws         = rt_.ws();
+    const ModelWeights& w = rt_.weights();
+    const bool head       = w.draft_head().codes != nullptr;
+    const int32_t n       = head ? w.draft_head().n : dims::kVocab;
+    if (head) {
+        fwd.draft_head(ws.mix, 1, ws.logits, s);
+    } else {
+        fwd.lm_head(ws.mix, 1, ws.logits, s);
+    }
+    step_greedy_draft_advance(ws.logits, n, head ? w.draft_vocab() : nullptr, src_hidden,
+                              dst_hidden, out_dev_, scratch_, dist, slot, s);
+}
+
 void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
@@ -155,27 +181,41 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
     fwd.lm_head(ws.mix, T, ws.logits, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
+    bool transition_done = false;
     if (T == 1) {
-        k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions,
-                  k::kSamplePurposeDecode, out_dev_->licensed, ws.sample_ws, ws.sample_ws_bytes, s);
-        step_finish_single(in_dev_, out_dev_, s);
+        if (raw_greedy_) {
+            step_greedy_decode_1(ws.logits, dims::kVocab, in_dev_, out_dev_, scratch_, config_dev_,
+                                 draft, s);
+            transition_done = draft;
+        } else {
+            k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions,
+                      k::kSamplePurposeDecode, out_dev_->licensed, ws.sample_ws,
+                      ws.sample_ws_bytes, s);
+            step_finish_single(in_dev_, out_dev_, s);
+        }
     } else {
-        k::argmax(ws.logits, T, dims::kVocab, out_dev_->target, s);
-        CUDA_CHECK(cudaMemcpyAsync(&out_dev_->length, &in_dev_->length, sizeof(int32_t),
-                                   cudaMemcpyDeviceToDevice, s));
-        k::speculative_accept(out_dev_->target, ws.logits, in_dev_->drafts, &in_dev_->k, T - 1,
-                              dims::kVocab, config_dev_, &out_dev_->length, &out_dev_->anchor,
-                              out_dev_->licensed, &out_dev_->licensed_count, &out_dev_->accepted,
-                              ws.accept_ws, ws.accept_ws_bytes, s, dists_->next,
-                              &in_dev_->draft_kind);
-        step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+        if (raw_greedy_) {
+            step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
+                                      st.gdn_control(), config_dev_, draft, s);
+            transition_done = draft;
+        } else {
+            k::argmax(ws.logits, T, dims::kVocab, out_dev_->target, s);
+            CUDA_CHECK(cudaMemcpyAsync(&out_dev_->length, &in_dev_->length, sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, s));
+            k::speculative_accept(out_dev_->target, ws.logits, in_dev_->drafts, &in_dev_->k, T - 1,
+                                  dims::kVocab, config_dev_, &out_dev_->length, &out_dev_->anchor,
+                                  out_dev_->licensed, &out_dev_->licensed_count,
+                                  &out_dev_->accepted, ws.accept_ws, ws.accept_ws_bytes, s,
+                                  dists_->next, &in_dev_->draft_kind);
+            step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+        }
         constexpr int32_t kBackgroundFoldCtas = 64;
         const cudaStream_t bg                 = draft ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
                     bg ? kBackgroundFoldCtas : 0);
         k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
     }
-    if (draft) enqueue_mtp(T, ws.X, s);
+    if (draft) enqueue_mtp(T, ws.X, s, transition_done);
     fwd.join_background(s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
 }
@@ -223,7 +263,7 @@ StepResult StepRunner::first_token(int32_t length) {
     if (draft) {
         CUDA_CHECK(cudaMemcpyAsync(x_ar_, x_last, sizeof(float) * dims::kStreamHidden,
                                    cudaMemcpyDeviceToDevice, s));
-        enqueue_mtp(1, x_ar_, s);
+        enqueue_mtp(1, x_ar_, s, /*transition_done=*/false);
     }
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
     CUDA_CHECK(cudaStreamSynchronize(s));
