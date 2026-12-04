@@ -5,10 +5,11 @@ namespace qwengine::kernels::detail {
 namespace {
 using Geometry       = Fp8Geometry<248320, 2048>;
 constexpr auto kKind = LinearEpilogue::StoreF32;
-using Gemv = Fp8GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
+using Gemv = Fp8GemvSchedule<8, 2, 16, 4, Fp8CodeCache::EvictFirst, 2, 2>;
 
 template <int Tile>
-using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 1 : 2>;
+using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 1 : 2,
+                                    Fp8A16KSplitCache::Default, Fp8A16KSplitCache::EvictFirst>;
 
 using Main128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
 using Tail64  = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;

@@ -120,12 +120,27 @@ __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
 
 template <int Values, int Rows, int AccumulatorChains>
 __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&codes)[Rows],
-                                                const std::uint32_t* activation_pairs,
+                                                const __nv_bfloat16* activation_ptr,
                                                 float (&accumulators)[Rows][AccumulatorChains]) {
+    std::uint32_t act_words[Values / 2];
+    if constexpr (Values == 4) {
+        const uint2 packed = load_vec<uint2>(activation_ptr);
+        act_words[0]       = packed.x;
+        act_words[1]       = packed.y;
+    } else {
+#pragma unroll
+        for (int chunk = 0; chunk < Values / 8; ++chunk) {
+            const uint4 packed     = load_vec<uint4>(activation_ptr + chunk * 8);
+            act_words[chunk * 4]     = packed.x;
+            act_words[chunk * 4 + 1] = packed.y;
+            act_words[chunk * 4 + 2] = packed.z;
+            act_words[chunk * 4 + 3] = packed.w;
+        }
+    }
     constexpr int kChainMask = AccumulatorChains - 1;
 #pragma unroll
     for (int pair = 0; pair < Values / 2; ++pair) {
-        const float2 activation = bf16x2_bits_to_float2(activation_pairs[pair]);
+        const float2 activation = bf16x2_bits_to_float2(act_words[pair]);
 #pragma unroll
         for (int row = 0; row < Rows; ++row) {
             const std::uint32_t word   = codes[row].words[pair >> 1];
@@ -172,7 +187,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int k_slice  = warp / Schedule::kRowWarps;
     const int row_begin =
         static_cast<int>(blockIdx.x) * kStoredRowsPerCta + row_warp * kStoredRowsPerWarp;
-    const auto* activation_pairs = reinterpret_cast<const std::uint32_t*>(pdl_coherent(x));
+    const __nv_bfloat16* const activations = pdl_coherent(x);
     const std::uint64_t evict_pol =
         Schedule::kCodeCache == Fp8CodeCache::EvictFirst ? l2::policy<l2::Evict::first>() : 0ull;
     float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
@@ -215,7 +230,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
         const int value_begin =
             (k_slice * kSlicePhases + slice_phase) * kValuesPerPhase + lane * Schedule::kValuesPerLane;
-        accumulate_rows(early[slice_phase], activation_pairs + value_begin / 2, accumulators);
+        accumulate_rows(early[slice_phase], activations + value_begin, accumulators);
     }
 #pragma unroll Schedule::kPhaseUnroll
     for (int slice_phase = kPreload; slice_phase < kSlicePhases; ++slice_phase) {
@@ -223,7 +238,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             (k_slice * kSlicePhases + slice_phase) * kValuesPerPhase + lane * Schedule::kValuesPerLane;
         Pack row_codes[Schedule::kRowsPerWarp];
         load_phase(slice_phase, row_codes, false);
-        accumulate_rows(row_codes, activation_pairs + value_begin / 2, accumulators);
+        accumulate_rows(row_codes, activations + value_begin, accumulators);
     }
 
     // Butterfly reduction: every lane holds every row total; lane u finishes stored unit u.
