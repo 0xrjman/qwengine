@@ -43,5 +43,5 @@ Vendored dependencies retain their original copyright and license notices:
   notices, along with the Unicode data notices reproduced in that file.
 
 No model weights are included in this source distribution. The Qwen4-35B-A3B
-weights and RadixArk/Qwen4-35B-A3B-NVFP4 checkpoint carry their own licenses
-and notices.
+base weights and the Integral-Inference/Qwen4-35B-A3B-NVFP4 quantization
+carry their own licenses and notices.
