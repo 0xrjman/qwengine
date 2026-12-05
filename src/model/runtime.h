@@ -65,6 +65,7 @@ public:
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
@@ -75,6 +76,8 @@ public:
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
     [[nodiscard]] io::PleStore& ple_store() noexcept { return *ple_store_; }
     [[nodiscard]] const io::PleStore& ple_store() const noexcept { return *ple_store_; }
+    [[nodiscard]] bool ple_in_vram() const noexcept { return ple_vram_.p != nullptr; }
+    [[nodiscard]] std::size_t ple_vram_bytes() const noexcept { return ple_vram_.bytes; }
     [[nodiscard]] uint8_t* ple_staging_host() const noexcept {
         return static_cast<uint8_t*>(ple_buf_.data());
     }
@@ -126,6 +129,8 @@ private:
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
+    DeviceBuffer ple_vram_;
+    kernels::PleDeviceTable ple_device_table_{};
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
