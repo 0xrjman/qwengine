@@ -26,6 +26,9 @@ struct StateOptions {
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
   bool has_mtp = true;
   bool has_dflash = false;
+  int32_t loop_passes = 1;       // recurrent core passes (1 = no looping)
+  int32_t loop_core_start = 12;  // inclusive
+  int32_t loop_core_end = 28;    // exclusive
 };
 
 struct QsaLayerState {
@@ -64,13 +67,19 @@ class ModelState {
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
 
-  // GDN: one state slot (the verify fold commits in place, source == destination).
-  [[nodiscard]] const kernels::GdnStatePool& gdn_pool() const noexcept { return gdn_pool_; }
-  [[nodiscard]] const kernels::GdnRecords& gdn_records() const noexcept { return gdn_records_; }
+  // GDN: one state pool + verify record buffer per recurrent loop pass (source == destination).
+  [[nodiscard]] int32_t num_loop_passes() const noexcept { return loop_passes_; }
+  [[nodiscard]] const kernels::GdnStatePool& gdn_pool(int32_t pass = 0) const {
+    return gdn_pools_.at(std::size_t(pass));
+  }
+  [[nodiscard]] const kernels::GdnRecords& gdn_records(int32_t pass = 0) const {
+    return gdn_records_.at(std::size_t(pass));
+  }
   [[nodiscard]] kernels::GdnStepControl* gdn_control() const noexcept { return gdn_control_; }
-  [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer) const;
-  [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer) const;
+  [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer, int32_t pass = 0) const;
+  [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer, int32_t pass = 0) const;
 
+  [[nodiscard]] int32_t qsa_cache_index(int32_t layer, int32_t pass = 0) const;
   [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const { return qsa_.at(std::size_t(cache)); }
 
   // PLE conv state bf16 [9][10240] (oldest first).
@@ -96,14 +105,18 @@ class ModelState {
  private:
   StateOptions options_;
   int32_t capacity_ = 0;
+  int32_t loop_passes_ = 1;
+  int32_t base_qsa_caches_ = kQsaCaches;
+  int32_t core_qsa_first_ = 0;
+  int32_t core_qsa_count_ = 0;
   int32_t num_qsa_caches_ = kQsaCaches;
   DeviceBuffer buffer_;  // when the state owns its memory
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
-  kernels::GdnStatePool gdn_pool_{};
-  kernels::GdnRecords gdn_records_{};
+  std::vector<kernels::GdnStatePool> gdn_pools_;
+  std::vector<kernels::GdnRecords> gdn_records_;
   kernels::GdnStepControl* gdn_control_ = nullptr;
-  std::array<QsaLayerState, kQsaCaches> qsa_{};
+  std::vector<QsaLayerState> qsa_;
   __nv_bfloat16* ple_state_ = nullptr;
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_k_{};
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_v_{};

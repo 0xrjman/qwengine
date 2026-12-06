@@ -93,6 +93,22 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_use_draft_head = true;
     } else if (arg == "--dflash-full-head") {
         options.dflash_use_draft_head = false;
+    } else if (arg == "--loop" || arg == "--loop-dir") {
+        options.loop_dir = value(arg == "--loop" ? "--loop" : "--loop-dir");
+    } else if (arg == "--loop-depth") {
+        const int depth = parse_nonnegative_int(value("--loop-depth"), "loop-depth");
+        if (depth < 1 || depth > 8) throw std::invalid_argument("--loop-depth must be in [1,8]");
+        options.loop_depth = depth;
+    } else if (arg == "--loop-cd-omega" || arg == "--loopcd-omega") {
+        options.loop_cd_omega = parse_float_in(
+            value(arg == "--loop-cd-omega" ? "--loop-cd-omega" : "--loopcd-omega"),
+            "loop-cd-omega", 0.0F, 2.0F);
+    } else if (arg == "--loop-cd-ref" || arg == "--loopcd-ref") {
+        const std::string_view ref = value(arg == "--loop-cd-ref" ? "--loop-cd-ref" : "--loopcd-ref");
+        if (ref == "first") options.loop_cd_ref_first = true;
+        else if (ref == "prev") options.loop_cd_ref_first = false;
+        else throw std::invalid_argument("invalid --loop-cd-ref (expected first|prev): " +
+                                         std::string(ref));
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--prefill-chunk") {
@@ -161,6 +177,10 @@ std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
+           "  --loop PATH               recurrent-depth loop adapter dir (e.g. Looped-Qwen4-35B-A3B; alias --loop-dir)\n"
+           "  --loop-depth N            core loop passes (1=off, 2, 3; default: adapter default)\n"
+           "  --loop-cd-omega F         LoopCD-Hidden extrapolation weight [0,2] (default: adapter default)\n"
+           "  --loop-cd-ref first|prev  LoopCD-Hidden reference pass (default: adapter default)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"

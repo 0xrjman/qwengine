@@ -75,6 +75,17 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
     best = std::max(best, kernels::linear_bf16_workspace_bytes(
                               256, 2048, LinearEpilogue::StoreF32, kernels::kDflashDraftSlots));
   }
+  if (o.has_loop) {
+    const int32_t r = std::max<int32_t>(16, o.loop_rank);
+    const LinearShape loop_bf16[] = {
+        {r, 2 * dims::kStreamHidden, LinearEpilogue::StoreBf16, T},
+        {dims::kStreamHidden, r, LinearEpilogue::StoreBf16, T},
+        {r, dims::kStreamHidden, LinearEpilogue::StoreBf16, T},
+    };
+    for (const auto& s : loop_bf16) {
+      best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
+    }
+  }
   return best;
 }
 
@@ -115,7 +126,14 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.selected = c.take<int32_t>(T * dims::kIndexerTopBlocks);
   w.counts = c.take<int32_t>(T);
   w.attn = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
-  c.off = std::max(c.off, gdn_end);
+  const std::size_t qsa_end = c.off;
+  if (o.has_loop) {
+    c.off = mixer_base;
+    w.loop_cat = c.take<__nv_bfloat16>(T * 2 * dims::kStreamHidden);
+    w.loop_mid = c.take<__nv_bfloat16>(T * std::size_t(std::max<int32_t>(16, o.loop_rank)));
+    w.loop_delta = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+  }
+  c.off = std::max({c.off, gdn_end, qsa_end});
 
   w.router = c.take<float>(T * dims::kRouterRows);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
@@ -174,6 +192,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_supp_ids = c.take<int32_t>(kernels::kDflashMaxSupplement);
     w.dflash_supp_count = c.take<int32_t>(4);
     w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
+  }
+
+  if (o.has_loop) {
+    w.loop_anchor = c.take<float>(T * dims::kStreamHidden);
+    w.loop_s_prev = c.take<float>(T * dims::kStreamHidden);
+    w.loop_s_ref = c.take<float>(T * dims::kStreamHidden);
   }
 
   w.linear_ws_bytes = linear_ws_bytes(o);

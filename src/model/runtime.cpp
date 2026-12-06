@@ -62,6 +62,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
         }
 
+        if (!options_.loop_dir.empty() && options_.loop_depth != 1) {
+            LoopLoadOptions lopt;
+            lopt.depth_override        = options_.loop_depth;
+            lopt.cd_omega_override     = options_.loop_cd_omega;
+            lopt.cd_ref_first_override = options_.loop_cd_ref_first;
+            loop_weights_              = LoopWeights::load(options_.loop_dir, stream_, lopt);
+        }
+
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
@@ -115,11 +123,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
         StateOptions sopt;
-        sopt.max_context = options_.max_context;
-        sopt.kv_format   = options_.kv;
-        sopt.has_mtp     = options_.mtp;
-        sopt.has_dflash  = has_dflash;
-        state_           = std::make_unique<ModelState>(sopt);
+        sopt.max_context     = options_.max_context;
+        sopt.kv_format       = options_.kv;
+        sopt.has_mtp         = options_.mtp;
+        sopt.has_dflash      = has_dflash;
+        sopt.loop_passes     = loop_weights_.num_passes();
+        sopt.loop_core_start = loop_weights_.core_start();
+        sopt.loop_core_end   = loop_weights_.core_end();
+        state_               = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
@@ -127,6 +138,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
+        wsopt.has_loop   = loop_weights_.loaded();
+        wsopt.loop_rank  = std::max(loop_weights_.config().entry_rank,
+                                    loop_weights_.config().mixer_rank);
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -218,6 +232,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.bg_stream        = bg_stream_;
     ctx.aux_stream       = aux_stream_;
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
+    ctx.loop             = loop_weights_.loaded() ? &loop_weights_ : nullptr;
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
@@ -374,34 +389,44 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         hooks->after_layer(-1, p0, T);
     }
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
-        forward_->layer(l, io, stream_);
-        if (hooks && hooks->after_layer) {
+    std::function<void(int32_t)> after_layer;
+    if (hooks && hooks->after_layer) {
+        after_layer = [&](int32_t l) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             hooks->after_layer(l, p0, T);
-        }
+        };
     }
-    if (hooks && hooks->on_logits) {
-        forward_->final_mixer(weights_.mixer(), w.X, T, w.mix, stream_);
-        for (int32_t r0 = 0; r0 < T; r0 += options_.logit_rows) {
-            const int32_t rows = std::min(options_.logit_rows, T - r0);
-            forward_->lm_head(w.mix + std::size_t(r0) * dims::kHidden, rows, w.logits, stream_);
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-            hooks->on_logits(p0 + r0, rows, w.logits);
+    const bool early_stop = hooks && hooks->stop_after_layer >= 0;
+    if (early_stop) {
+        const int32_t stop_l = std::min<int32_t>(hooks->stop_after_layer, dims::kLayers - 1);
+        for (int32_t l = 0; l <= stop_l; ++l) {
+            forward_->layer(l, io, stream_, /*loop_pass=*/0, /*capture_dflash=*/false);
+            if (after_layer) after_layer(l);
         }
-    }
-    if (options_.mtp) {
-        const int32_t cols = has_next ? T : T - 1;
-        if (cols > 0) {
-            StepIo mio        = io;
-            mio.T             = cols;
-            mio.tokens        = w.tokens + 1;
-            mio.last_position = p0 + cols - 1;
-            forward_->mtp_layer_prefill(w.X, mio, stream_);
+    } else {
+        forward_->all_layers(io, stream_, after_layer);
+        if (hooks && hooks->on_logits) {
+            forward_->final_mixer(weights_.mixer(), w.X, T, w.mix, stream_);
+            for (int32_t r0 = 0; r0 < T; r0 += options_.logit_rows) {
+                const int32_t rows = std::min(options_.logit_rows, T - r0);
+                forward_->lm_head(w.mix + std::size_t(r0) * dims::kHidden, rows, w.logits, stream_);
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+                hooks->on_logits(p0 + r0, rows, w.logits);
+            }
         }
-    }
-    if (dflash_weights_.loaded()) {
-        forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
+        if (options_.mtp) {
+            const int32_t cols = has_next ? T : T - 1;
+            if (cols > 0) {
+                StepIo mio        = io;
+                mio.T             = cols;
+                mio.tokens        = w.tokens + 1;
+                mio.last_position = p0 + cols - 1;
+                forward_->mtp_layer_prefill(w.X, mio, stream_);
+            }
+        }
+        if (dflash_weights_.loaded()) {
+            forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
+        }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
@@ -467,6 +492,10 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (loop_weights_.loaded()) {
+        o << ", loop T=" << loop_weights_.num_passes() << " ("
+          << double(loop_weights_.vram_bytes()) / double(1 << 20) << " MiB)";
     }
     return o.str();
 }

@@ -9,6 +9,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/ple/ple.h"
 #include "model/dflash_weights.h"
+#include "model/loop_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
 #include "model/workspace.h"
@@ -69,6 +70,7 @@ struct ForwardContext {
     cudaStream_t aux_stream              = nullptr;
     const RuntimeAblation* ablation      = nullptr;
     const DFlashWeights* dflash          = nullptr;
+    const LoopWeights* loop              = nullptr;
 };
 
 class Forward {
@@ -93,7 +95,12 @@ public:
     }
 
     void embed(const StepIo& io, cudaStream_t s);
-    void layer(int32_t l, const StepIo& io, cudaStream_t s);
+    void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
+               bool capture_dflash = true);
+    // Runs all 40 decoder layers, looping [core_start, core_end) with cross-pass bridges when
+    // ctx_.loop is loaded (and executing the exact linear 0..39 loop with zero overhead when off).
+    void all_layers(const StepIo& io, cudaStream_t s,
+                    const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s);
     void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
@@ -130,10 +137,13 @@ private:
                   const Fp8Weight& down, cudaStream_t s);
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s);
     void ple(const StepIo& io, cudaStream_t s);
-    void gdn(int32_t l, const StepIo& io, cudaStream_t s);
+    void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s);
+    void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
+    void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
+                          cudaStream_t s);
 
     cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
     void join_aux(cudaStream_t s);

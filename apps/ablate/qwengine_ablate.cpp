@@ -107,6 +107,10 @@ struct CliArgs {
     std::filesystem::path model_dir;
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head = true;
+    std::filesystem::path loop_dir;
+    int32_t loop_depth         = 0;
+    std::optional<float> loop_cd_omega;
+    std::optional<bool> loop_cd_ref_first;
     int32_t max_context        = 16384;
     int32_t prefill_chunk      = 2048;
     qwengine::kernels::QsaKvFormat kv = qwengine::kernels::QsaKvFormat::K8V8;
@@ -130,6 +134,17 @@ CliArgs parse_args(int argc, char** argv) {
             args.dflash_dir = need("--dflash-dir");
         } else if (a == "--no-dflash-draft-head") {
             args.dflash_use_draft_head = false;
+        } else if (a == "--loop" || a == "--loop-dir") {
+            args.loop_dir = need(a == "--loop" ? "--loop" : "--loop-dir");
+        } else if (a == "--loop-depth") {
+            args.loop_depth = std::stoi(need("--loop-depth"));
+        } else if (a == "--loop-cd-omega" || a == "--loopcd-omega") {
+            args.loop_cd_omega = std::stof(need("--loop-cd-omega"));
+        } else if (a == "--loop-cd-ref" || a == "--loopcd-ref") {
+            const std::string v = need("--loop-cd-ref");
+            if (v == "first") args.loop_cd_ref_first = true;
+            else if (v == "prev") args.loop_cd_ref_first = false;
+            else throw std::invalid_argument("unknown --loop-cd-ref: " + v);
         } else if (a == "--ctx") {
             args.max_context = std::stoi(need("--ctx"));
         } else if (a == "--prefill-chunk") {
@@ -174,6 +189,10 @@ public:
               ropt.model_dir             = args.model_dir;
               ropt.dflash_dir            = args.dflash_dir;
               ropt.dflash_use_draft_head = args.dflash_use_draft_head;
+              ropt.loop_dir              = args.loop_dir;
+              ropt.loop_depth            = args.loop_depth;
+              ropt.loop_cd_omega         = args.loop_cd_omega;
+              ropt.loop_cd_ref_first     = args.loop_cd_ref_first;
               ropt.max_context           = args.max_context;
               ropt.prefill_chunk         = args.prefill_chunk;
               ropt.kv                    = args.kv;
@@ -247,6 +266,7 @@ public:
         if (cmd == "logprobs_topk") return cmd_logprobs_topk(req);
         if (cmd == "kld_against") return cmd_kld_against(req);
         if (cmd == "score_prompt_logits") return cmd_score_prompt_logits(req);
+        if (cmd == "dump_anchors") return cmd_dump_anchors(req);
         throw std::invalid_argument("unknown cmd: " + cmd);
     }
 
@@ -475,8 +495,14 @@ private:
             for (const auto& sid : req["stop_ids"]) stops.insert(sid.get<int32_t>());
         }
 
-        qwengine::kernels::SamplingConfig greedy;
-        greedy.temperature = 0.0f;
+        qwengine::kernels::SamplingConfig scfg;
+        scfg.temperature       = req.value("temperature", 0.0f);
+        scfg.top_k             = req.value("top_k", 20);
+        scfg.top_p             = req.value("top_p", 1.0f);
+        scfg.min_p             = req.value("min_p", 0.0f);
+        scfg.presence_penalty  = req.value("presence_penalty", 0.0f);
+        scfg.frequency_penalty = req.value("frequency_penalty", 0.0f);
+        scfg.seed              = req.value("seed", std::uint64_t{42});
 
         json texts      = json::array();
         json contents   = json::array();
@@ -489,7 +515,9 @@ private:
         for (std::size_t idx = 0; idx < prompts.size(); ++idx) {
             auto ids = prompts[idx].get<std::vector<int32_t>>();
             rt_.reset_sequence();
-            runner_.set_sampling(greedy);
+            qwengine::kernels::SamplingConfig pcfg = scfg;
+            pcfg.seed = scfg.seed + static_cast<std::uint64_t>(idx);
+            runner_.set_sampling(pcfg);
             rt_.prefill(ids);
 
             std::vector<int32_t> gen;
@@ -1212,6 +1240,67 @@ private:
         }
         return {{"ok", true}, {"logprobs", std::move(out_lp)}, {"top1_ids", std::move(out_top1)},
                 {"seconds", elapsed_sec(t0)}};
+    }
+
+    json cmd_dump_anchors(const json& req) {
+        using namespace qwengine::dims;
+        const auto t0       = Clock::now();
+        const int32_t layer = req.value("layer", 11);
+        const bool as_bf16  = req.value("as_bf16", true);
+        if (layer < 0 || layer >= kLayers) throw std::invalid_argument("dump_anchors: invalid layer");
+
+        const auto& seqs = req.at("seqs");
+        std::vector<float> h_chunk_f32;
+        std::vector<uint16_t> h_chunk_bf16;
+        int64_t total_tokens = 0;
+
+        for (const auto& s : seqs) {
+            auto ids                = s.at("ids").get<std::vector<int32_t>>();
+            const std::string out_p = s.at("out_file").get<std::string>();
+            std::filesystem::path p(out_p);
+            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(out_p, std::ios::binary);
+            if (!out) throw std::runtime_error("dump_anchors: cannot open " + out_p);
+
+            qwengine::model::PrefillHooks hooks;
+            hooks.stop_after_layer = layer;
+            hooks.after_layer = [&](int32_t l, int32_t /*pos0*/, int32_t T) {
+                if (l != layer) return;
+                const std::size_t elems = std::size_t(T) * std::size_t(kStreamHidden);
+                h_chunk_f32.resize(elems);
+                CUDA_CHECK(cudaMemcpyAsync(h_chunk_f32.data(), rt_.ws().X, elems * sizeof(float),
+                                           cudaMemcpyDeviceToHost, rt_.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+                if (as_bf16) {
+                    h_chunk_bf16.resize(elems);
+                    for (std::size_t i = 0; i < elems; ++i) {
+                        uint32_t bits;
+                        std::memcpy(&bits, &h_chunk_f32[i], sizeof(bits));
+                        bits += 0x7FFFu + ((bits >> 16) & 1u);
+                        h_chunk_bf16[i] = static_cast<uint16_t>(bits >> 16);
+                    }
+                    out.write(reinterpret_cast<const char*>(h_chunk_bf16.data()),
+                              std::streamsize(elems * sizeof(uint16_t)));
+                } else {
+                    out.write(reinterpret_cast<const char*>(h_chunk_f32.data()),
+                              std::streamsize(elems * sizeof(float)));
+                }
+                if (!out) throw std::runtime_error("dump_anchors: write failed for " + out_p);
+            };
+
+            rt_.reset_sequence();
+            rt_.prefill(ids, &hooks);
+            total_tokens += int64_t(ids.size());
+        }
+
+        const double secs = elapsed_sec(t0);
+        return {
+            {"ok", true},
+            {"seqs", seqs.size()},
+            {"total_tokens", total_tokens},
+            {"tokens_per_sec", secs > 0 ? double(total_tokens) / secs : 0.0},
+            {"seconds", secs},
+        };
     }
 
     std::filesystem::path model_dir_;

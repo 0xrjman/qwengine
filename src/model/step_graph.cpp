@@ -230,7 +230,7 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
     fwd.embed(io, s);
-    for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+    fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
     fwd.lm_head(ws.mix, T, ws.logits, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
@@ -264,8 +264,18 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         // Leave ~42 SMs immediately available for the overlapped draft pass while scaling with GPU SM count.
         const bool overlap_fold = draft || dflash_;
         const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? bg_fold_ctas_ : 0);
+        int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
+        if (rt_.has_loop()) {
+            const auto& lw = rt_.loop_weights();
+            core_gdn_lo = dims::gdn_index(lw.core_start());
+            core_gdn_hi = dims::gdn_index(lw.core_end());
+        }
+        for (int32_t p = 0; p < st.num_loop_passes(); ++p) {
+            const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
+            const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
+            k::gdn_fold(st.gdn_pool(p), st.gdn_records(p), st.gdn_control(), T, bg ? bg : s,
+                        bg ? bg_fold_ctas_ : 0, lo, hi);
+        }
         k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
     }
     if (dflash_) {

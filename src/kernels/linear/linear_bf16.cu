@@ -163,6 +163,16 @@ const std::array kEntries{
               launch_epilogue<LinearEpilogue::SwiGlu>},
     Bf16Entry{2048, 6144, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{2048, 10240, S, launch_gemv<2, 2, 2, S>, nullptr},
+    // Recurrent-depth loop bridge projections (WorkspaceEntry & CrossPassMixer, rank 64/128/256).
+    Bf16Entry{64, 16384, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{64, 8192, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{8192, 64, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{128, 16384, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{128, 8192, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{8192, 128, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{256, 16384, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{256, 8192, S, launch_gemv<1, 1, 8, S>, nullptr},
+    Bf16Entry{8192, 256, S, launch_gemv<2, 4, 1, S>, nullptr},
 };
 
 const Bf16Entry* find_entry(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {

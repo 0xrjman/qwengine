@@ -77,6 +77,11 @@ struct EngineOptions {
     // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head = true;
+    // Optional recurrent-depth middle-block loop adapter directory (e.g. Looped-Qwen4-35B-A3B).
+    std::filesystem::path loop_dir;
+    std::int32_t loop_depth = 0;  // 0 = adapter default, 1 = off, 2..3 = core loop passes
+    std::optional<float> loop_cd_omega;
+    std::optional<bool> loop_cd_ref_first;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;

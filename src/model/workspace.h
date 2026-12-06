@@ -21,6 +21,8 @@ struct WorkspaceOptions {
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
+  bool has_loop = false;       // allocate recurrent-depth loop buffers
+  int32_t loop_rank = 128;     // max(entry_rank, mixer_rank)
 };
 
 struct Workspace {
@@ -106,6 +108,14 @@ struct Workspace {
   int32_t* dflash_supp_ids = nullptr;         // [512] out-of-draft-vocab recently-used token ids
   int32_t* dflash_supp_count = nullptr;       // [1] active supplement count (<= 512)
   float* dflash_supp_logits = nullptr;        // [7][512] supplement logits
+
+  // Loop adapter scratch (only populated when options.has_loop is true; cat/mid/delta alias GDN/QSA).
+  float* loop_anchor = nullptr;         // FP32 [T][8192]
+  float* loop_s_prev = nullptr;         // FP32 [T][8192]
+  float* loop_s_ref = nullptr;          // FP32 [T][8192] (s_0 for LoopCD-Hidden ref="first")
+  __nv_bfloat16* loop_cat = nullptr;    // BF16 [T][16384]
+  __nv_bfloat16* loop_mid = nullptr;    // BF16 [T][loop_rank]
+  __nv_bfloat16* loop_delta = nullptr;  // BF16 [T][8192]
 
   // Kernel scratch.
   void* linear_ws = nullptr;   std::size_t linear_ws_bytes = 0;

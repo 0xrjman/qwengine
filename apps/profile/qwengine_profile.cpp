@@ -89,7 +89,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     // Warmup 2 full passes
     for (int w = 0; w < 2; ++w) {
         fwd.embed(io, s);
-        for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+        fwd.all_layers(io, s);
         fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
         fwd.lm_head(ws.mix, T, ws.logits, s);
         CUDA_CHECK(cudaStreamSynchronize(s));
@@ -366,6 +366,10 @@ int main(int argc, char** argv) {
             else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
+            else if ((a == "--loop" || a == "--loop-dir") && i + 1 < argc) opt.loop_dir = argv[++i];
+            else if (a == "--loop-depth" && i + 1 < argc) opt.loop_depth = std::stoi(argv[++i]);
+            else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
+                opt.loop_cd_omega = std::stof(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;

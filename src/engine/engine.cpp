@@ -300,6 +300,10 @@ void Engine::Impl::start_runtime() {
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
+    ro.loop_dir              = options.loop_dir;
+    ro.loop_depth            = options.loop_depth;
+    ro.loop_cd_omega         = options.loop_cd_omega;
+    ro.loop_cd_ref_first     = options.loop_cd_ref_first;
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
@@ -352,7 +356,8 @@ void Engine::Impl::start_runtime() {
     memory.device_total_bytes   = total;
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
-        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() + rt_->ple_vram_bytes();
+        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
+        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();

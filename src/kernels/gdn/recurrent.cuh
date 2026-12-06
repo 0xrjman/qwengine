@@ -183,8 +183,9 @@ struct StagedParams {
     __nv_bfloat16* conv_state;
     const GdnStepControl* control;
     __nv_bfloat16* out;
-    std::int32_t layer; // Decode/Record
+    std::int32_t layer; // Decode/Record (or Fold layer_begin)
     std::int32_t width;
+    std::int32_t layer_end; // Fold exclusive upper bound (default kLayers)
 };
 
 // Fold: conv history of the committed prefix, tail3(source history ‖ record[0:commit]).
@@ -525,14 +526,16 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
         staged_record_fast(p, tile);
         return;
     }
-    constexpr int kTiles = kValueHeadCount * kLayers * kStateTiles;
+    constexpr int kTilesPerLayer = kValueHeadCount * kStateTiles;
+    const int tile_begin         = p.layer * kTilesPerLayer;
+    const int tile_end           = p.layer_end * kTilesPerLayer;
     pdl_trigger();
     pdl_wait();
     const GdnStepControl control = *p.control;
     const std::int32_t valid     = min(max(control.commit, 0), p.width);
     const int ctas               = static_cast<int>(gridDim.x * gridDim.z);
-    for (int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x); tile < kTiles;
-         tile += ctas) {
+    for (int tile = tile_begin + static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+         tile < tile_end; tile += ctas) {
         staged_fold_fast(p, control, valid, tile);
     }
 }
