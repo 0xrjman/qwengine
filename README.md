@@ -13,6 +13,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Auto VRAM-resident or parallel `mmap` FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) automatically loaded directly into VRAM when `>= 21.1 GiB` free VRAM remains (e.g. RTX PRO 6000 96 GB — zero host gather, zero page-cache stalls; override via `QWENGINE_PLE_VRAM=0|1`), or gathered on 32 GB GPUs with a persistent multi-threaded worker pool + 8-row prefetch + non-blocking sequential background page-cache pre-warming (`QWENGINE_PLE_PREWARM=0|1`).
 - **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
 - **Dual-bank CUDA-graphed decode & verify (`T = 1..8`)**: Pre-warmed at startup for both sampled and raw-greedy modes (zero graph invalidation when toggling `temperature=0`), dynamic SM sizing across Blackwell SKUs (RTX 5090 / RTX PRO 6000), cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), 100% bit-exact greedy parity, and zero-CUB warp-bitonic top-20 exact speculative sampling.
+- **Native CUDA-graphed recurrent-depth looping (`--loop`)**: Zero-LoRA Open-Channel v4 loop bridge support (`22.8 MiB` VRAM, compatible with `mlx/default_t{2,3}` and `sushi/default_t{2,3}` sidecars such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)), with fused BF16/FP32 CUDA kernels, per-pass GDN/QSA state isolation (core-sliced `gdn_fold`), full DFlash2/MTP speculative decoding, optional LoopCD-Hidden extrapolation (`--loop-cd-omega`), multi-turn snapshot reuse, and full 256K context in `25.39 GiB` (`T=2`) / `26.54 GiB` (`T=3`) on a single 32 GB RTX 5090.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
 ## Measured Performance (RTX 5090)
@@ -33,6 +34,17 @@ Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Q
 - CUDA-graph step latency (`qwengine-profile`): **3,080 us** (`T=1`), **3,697 us** (`T=4 verify+DFlash2`), **4,543 us** (`T=8 verify+DFlash2`, down from `5,276 us` initial integration).
 - Cold startup time: **4.1–4.3 s** (including `0.14 s` DFlash2 load from page cache / NVMe).
 - VRAM usage (DFlash2): **21.19–21.45 GiB** at 8K–33K ctx, **23.85 GiB** at 256K ctx (`k8v8`, `prefill-chunk 4096`, VRAM-resident `embed_tokens`).
+
+### Recurrent-Depth Looping (`--loop`, RTX 5090 + DFlash2)
+
+| Depth | Adapter VRAM | 32K Ctx VRAM | 256K Ctx VRAM | CUDA-Graph `T=1` | CUDA-Graph `T=8` Verify+DF2 | `coding-turn1` (`--spec auto`) | Real AIME Thinking |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `T=1` (off) | `0 MiB` | `21.45 GiB` | `23.85 GiB` | `3,080 us` | `4,543 us` | `718 tok/s` | `652–715 tok/s` |
+| `T=2` | `22.5 MiB` | `22.05 GiB` | `25.39 GiB` | `4,071 us` | `6,191 us` | `672 tok/s` | `~530 tok/s` |
+| `T=3` | `22.8 MiB` | `22.26 GiB` | `26.54 GiB` | `5,037 us` | `7,776 us` | `558 tok/s` | `410–450 tok/s` |
+
+- Verified bit-exact greedy `T=3` parity across eager (`--spec none --no-cuda-graph`), CUDA-graphed MTP, and CUDA-graphed DFlash2 (`0` char diff), plus exact multi-turn prefix-cache snapshot reuse in `qwengine-serve`.
+- On `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `T=3` preserves abliteration cleanly (`20–21/340` actual refusals vs `23/340` at `T=1`, `Math 20/20`, `Code 12/12`, `MCQ 12/12`) and reaches **100.0% uncapped accuracy across 120 paired AIME 2024+2025 trials** (`105/105` uncapped with MIT Phase-A; `107/120` total / `107/107` uncapped with Stage-2 GSPO RLVR, vs `105/120` / `105/108` at `T=1`).
 
 ## Quick Install (RTX 5090, Linux x86_64)
 
@@ -101,6 +113,22 @@ Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for l
 
 Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwen4 reasoning efforts: `xhigh`, `high` (default), `low`, `off`.
 
+### Recurrent-Depth Looping (`--loop`)
+
+Pass any Open-Channel v4 `loop_adapter_mlx.{safetensors,json}` directory (such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)) to `qwengine`, `qwengine-serve`, `qwengine-bench`, or `qwengine-profile`:
+
+```bash
+./build/apps/qwengine \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --loop /path/to/loop-adapter \
+  --loop-depth 3 \
+  --prompt "Prove there are infinitely many primes congruent to 3 mod 4." \
+  --stats
+```
+
+Optional flags: `--loop-depth 1|2|3` (default from adapter JSON), `--loop-cd-omega <float>` (LoopCD-Hidden extrapolation weight, default `0.0`), `--loop-cd-ref first|prev`. For the `qwengine` systemd wrapper, set `QWENGINE_LOOP_DIR`, `QWENGINE_LOOP_DEPTH`, and optionally `QWENGINE_LOOP_CD_OMEGA` in `~/.config/qwengine/env`.
+
 ### OpenAI-Compatible Server (`qwengine-serve`)
 
 ```bash
@@ -138,6 +166,7 @@ Exposes:
 ## Credits
 
 - **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
+- **Recurrent-Depth Loop Architecture & Adapter**: Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License) for the Open-Channel v4 loop bridge format and Phase-A adapter.
 - **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 
 ## License
