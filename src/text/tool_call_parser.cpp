@@ -214,6 +214,7 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
         contracts.tools.push_back(std::move(compiled));
         return;
     }
+    existing->declared_once = false;
     if (existing->unambiguous && !same_contract(*existing, compiled)) {
         existing->parameters.clear();
         existing->unambiguous = false;
@@ -460,18 +461,38 @@ private:
         if (!valid_function_name(call.name, max_name_length_)) {
             return FallbackReason::InvalidToolName;
         }
-        if (contract_.enforce_declared_names &&
-            find_tool_contract(contract_, call.name) == nullptr) {
-            return FallbackReason::UndeclaredTool;
+        const bool needs_alias = contract_.enforce_declared_names &&
+                                 find_tool_contract(contract_, call.name) == nullptr;
+        const Contract::Tool* alias = nullptr;
+        if (needs_alias) {
+            if (call.name == "exec" && valid_function_name("exec_command", max_name_length_)) {
+                alias = find_tool_contract(contract_, "exec_command");
+            }
+            if (alias == nullptr || !alias->unambiguous || !alias->declared_once) {
+                return FallbackReason::UndeclaredTool;
+            }
+            const auto* cmd = find_parameter_contract(*alias, "cmd");
+            if (cmd == nullptr || cmd->policy != NormalizationPolicy::DeclaredTypes ||
+                cmd->types.bits != type_bit(SchemaType::String)) {
+                return FallbackReason::UndeclaredTool;
+            }
         }
         pos = name_end + 1;
 
         for (;;) {
             skip_format_whitespace(text_, pos);
-            if (consume(pos, kFunctionClose)) { return FallbackReason::None; }
+            if (consume(pos, kFunctionClose)) { break; }
             const FallbackReason failure = parse_parameter(pos, call);
             if (failure != FallbackReason::None) { return failure; }
         }
+        if (alias != nullptr) {
+            if (std::none_of(call.parameters.begin(), call.parameters.end(),
+                             [](const RawParameter& param) { return param.name == "cmd"; })) {
+                return FallbackReason::UndeclaredTool;
+            }
+            call.name = alias->name;
+        }
+        return FallbackReason::None;
     }
 
     FallbackReason parse_parameter(std::size_t& pos, RawToolCall& call) const {

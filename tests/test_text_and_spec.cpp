@@ -5,6 +5,7 @@
 #include "serve/cli_common.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/tool_call_parser.h"
 
 #include <filesystem>
 #include <iostream>
@@ -21,6 +22,55 @@ void require(bool cond, const char* msg) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
     }
+}
+
+void test_exec_tool_alias() {
+    using namespace qwengine::text;
+    using Reason = ToolCallParseFallbackReason;
+    const std::string canonical =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}}}}})";
+    const std::string wrong_type =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":"integer"}}}}})";
+    const std::string malformed =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":true}}}}})";
+    const std::string exact =
+        R"({"type":"function","function":{"name":"exec","parameters":{"properties":{"cmd":{"type":"integer"},"timeout_ms":{"type":"integer"}}}}})";
+    const std::string call =
+        "<tool_call><function=exec><parameter=cmd>123</parameter>"
+        "<parameter=timeout_ms>42</parameter></function></tool_call>";
+    const auto parse = [&](const std::string& output, std::vector<std::string> tools) {
+        return parse_qwen_tool_call_output(output, 64, *build_tool_call_output_contract(tools, true));
+    };
+    const auto check_fallback = [&](const std::string& output, std::vector<std::string> tools,
+                                    Reason reason) {
+        const auto result = parse(output, tools);
+        require(!result.is_tool_call_response && result.tool_calls.empty() &&
+                    result.content == output && result.diagnostics.fallback_reason == reason,
+                "invalid exec alias must fall back verbatim");
+    };
+
+    const auto aliased = parse(call, {canonical});
+    require(aliased.tool_calls.size() == 1 && aliased.tool_calls[0].name == "exec_command" &&
+                aliased.tool_calls[0].arguments_json == R"({"cmd":"123","timeout_ms":42})",
+            "exec alias must use the canonical tool contract");
+    const auto exact_match = parse(call, {canonical, exact});
+    require(exact_match.tool_calls.size() == 1 && exact_match.tool_calls[0].name == "exec" &&
+                exact_match.tool_calls[0].arguments_json == R"({"cmd":123,"timeout_ms":42})",
+            "exact exec declaration must take precedence");
+
+    check_fallback(call, {}, Reason::UndeclaredTool);
+    check_fallback(call, {wrong_type}, Reason::UndeclaredTool);
+    check_fallback(call, {malformed}, Reason::UndeclaredTool);
+    check_fallback(call, {canonical, wrong_type}, Reason::UndeclaredTool);
+    check_fallback(call, {canonical, canonical}, Reason::UndeclaredTool);
+    check_fallback("<tool_call><function=exec><parameter=timeout_ms>42</parameter>"
+                   "</function></tool_call>", {canonical}, Reason::UndeclaredTool);
+    check_fallback("<tool_call><function=exec>text(await tools.exec_command({}))"
+                   "</function></tool_call>", {canonical}, Reason::MalformedStructure);
+    check_fallback("<tool_call><function=exec><parameter=cmd>first</parameter>"
+                   "<parameter=cmd>second</parameter></function></tool_call>",
+                   {canonical}, Reason::DuplicateParameter);
+    check_fallback("<exec><cmd>123</cmd></exec>", {canonical}, Reason::None);
 }
 
 void test_reasoning_effort_and_cli() {
@@ -132,6 +182,7 @@ void test_qwen4_frontend_if_present() {
 
 int main() {
     std::cout << "[test_text_and_spec]\n";
+    test_exec_tool_alias();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_qwen4_frontend_if_present();
