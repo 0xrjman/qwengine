@@ -760,13 +760,17 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     return visible;
 }
 
-ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
+ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(bool capacity_limited) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     finished_ = true;
     if (!contract_) { return {}; }
 
     ParsedToolCallOutput parsed =
         parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_);
+    if (capacity_limited && saw_tool_marker_ && !parsed.is_tool_call_response) {
+        tool_region_.clear();
+        return Terminal{.content = {}, .tool_calls = {}, .diagnostics = parsed.diagnostics};
+    }
     if (saw_tool_marker_ && parsed.is_tool_call_response) {
         trailing_whitespace_.clear();
         tool_region_.clear();
@@ -777,7 +781,8 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
     }
 
     std::string tail = std::move(trailing_whitespace_);
-    tail.append(kToolOpen.substr(0, marker_prefix_bytes_));
+    const auto marker_prefix = kToolOpen.substr(0, marker_prefix_bytes_);
+    if (!capacity_limited || !marker_prefix.starts_with("<tool")) { tail.append(marker_prefix); }
     marker_prefix_bytes_ = 0;
     tail += tool_region_;
     tool_region_.clear();
