@@ -48,6 +48,7 @@ struct ToolCallOutputContract {
         std::vector<Parameter> parameters;
         bool unambiguous = true;
         bool declared_once = true;
+        bool parameter_names_known = true;
     };
 
     std::vector<Tool> tools;

@@ -73,6 +73,94 @@ void test_exec_tool_alias() {
     check_fallback("<exec><cmd>123</cmd></exec>", {canonical}, Reason::None);
 }
 
+void test_nameless_shell_tool_call() {
+    using namespace qwengine::text;
+    using Reason = ToolCallParseFallbackReason;
+    const auto tool = [](std::string name, std::string schema) {
+        return R"({"type":"function","function":{"name":")" + name +
+               R"(","parameters":)" + schema + "}}";
+    };
+    const std::string schema =
+        R"({"properties":{"cmd":{"type":"string"},"tty":{"type":"boolean"},"timeout_ms":{"type":"integer"},"workdir":{"type":"string"},"legacy":{"$ref":"#/opaque"}}})";
+    const std::string shell = tool("exec_command", schema);
+    const std::string alias = tool("exec", schema);
+    const std::string cmd_only = tool("run_shell", R"({"properties":{"cmd":{"type":"string"}}})");
+    const std::string no_cmd = tool("configure", R"({"properties":{"tty":{"type":"boolean"},"timeout_ms":{"type":"integer"}}})");
+    const std::string opaque = tool("maybe_shell", R"({"$ref":"#/opaque"})");
+    const std::string opaque_fields = tool("maybe_shell", R"({"properties":{"cmd":{"$ref":"#/opaque"},"tty":{"$ref":"#/opaque"},"timeout_ms":{"$ref":"#/opaque"}}})");
+    const std::string wrong_cmd = tool("exec_command", R"({"properties":{"cmd":{"type":"integer"}}})");
+    const std::string opaque_shell = tool("exec_command", R"({"$ref":"#/opaque","properties":{"cmd":{"type":"string"}}})");
+    const std::string command = "<tool_call><parameter=cmd>123</parameter>";
+    const std::string tty = "<parameter=tty>TRUE</parameter>";
+    const std::string timeout = "<parameter=timeout_ms>42</parameter>";
+    const std::string close = "</tool_call>";
+    const std::string call = command + tty + timeout + close;
+    const auto parse = [](const std::string& output, std::vector<std::string> tools) {
+        return parse_qwen_tool_call_output(output, 64, *build_tool_call_output_contract(tools, true));
+    };
+    const auto check_fallback = [&](const std::string& output, std::vector<std::string> tools,
+                                    Reason reason = Reason::UndeclaredTool) {
+        const auto result = parse(output, tools);
+        if (result.is_tool_call_response || !result.tool_calls.empty() ||
+            result.content != output || result.diagnostics.fallback_reason != reason) {
+            std::cerr << "Invalid nameless call did not fall back verbatim: " << output << '\n';
+            std::exit(1);
+        }
+    };
+
+    const auto recovered = parse("Running now.\n" + call, {shell, cmd_only, no_cmd});
+    require(recovered.is_tool_call_response && recovered.content == "Running now." &&
+                recovered.tool_calls.size() == 1 &&
+                recovered.tool_calls[0].name == "exec_command" &&
+                recovered.tool_calls[0].arguments_json == R"({"cmd":"123","tty":true,"timeout_ms":42})",
+            "nameless shell call must recover with typed arguments");
+    const auto empty_string = parse(command + "<parameter=workdir></parameter>" + close, {shell});
+    require(empty_string.tool_calls.size() == 1 &&
+                empty_string.tool_calls[0].arguments_json == R"({"cmd":"123","workdir":""})",
+            "declared string policy must retain an empty optional string");
+
+    check_fallback(call, {});
+    check_fallback(call, {alias});
+    check_fallback(command + close, {wrong_cmd});
+    check_fallback(command + close, {opaque_shell});
+    check_fallback(call, {shell, shell});
+    check_fallback(call, {shell, wrong_cmd});
+    check_fallback(call, {shell, alias});
+    check_fallback(command + close, {shell, cmd_only});
+    check_fallback(call, {shell, opaque});
+    check_fallback(call, {shell, opaque_fields});
+    check_fallback("<tool_call>" + tty + close, {shell});
+    check_fallback("<tool_call><parameter=cmd>\n \t\n</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=unknown>foo</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=legacy>foo</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=tty>yes</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=timeout_ms>2.5</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=timeout_ms></parameter>" + close, {shell});
+    check_fallback(call + command, {shell}, Reason::MalformedStructure);
+    check_fallback(command + "</function>" + close, {shell}, Reason::MalformedStructure);
+    check_fallback(command + tty + tty + close, {shell}, Reason::DuplicateParameter);
+    check_fallback("<tool_call><parameter=cmd>echo</tool_call></parameter>" + close,
+                   {shell}, Reason::MalformedStructure);
+    check_fallback(call + "<tool_call><function=unknown></function></tool_call>", {shell});
+    check_fallback(call + " trailing text", {shell}, Reason::TrailingContent);
+
+    const std::string named_call =
+        "<tool_call><function=exec_command><parameter=cmd>123</parameter>"
+        "<parameter=tty>yes</parameter><parameter=timeout_ms></parameter></function></tool_call>";
+    const auto named = parse(named_call, {shell, shell});
+    require(named.tool_calls.size() == 1 &&
+                named.tool_calls[0].arguments_json == R"({"cmd":"123","tty":"yes"})" &&
+                named.diagnostics.schema_mismatch_arguments == 1 &&
+                named.diagnostics.empty_arguments_omitted == 1,
+            "exact name with identical declarations must use declared normalization");
+    const auto conflicting = parse(named_call, {shell, wrong_cmd, shell});
+    require(conflicting.tool_calls.size() == 1 &&
+                conflicting.tool_calls[0].arguments_json == R"({"cmd":123,"tty":"yes","timeout_ms":""})" &&
+                conflicting.diagnostics.schema_mismatch_arguments == 0 &&
+                conflicting.diagnostics.empty_arguments_omitted == 0,
+            "exact name with conflicting declarations must use legacy normalization");
+}
+
 void test_reasoning_effort_and_cli() {
     require(parse_reasoning_effort("xhigh") == ReasoningEffort::XHigh, "parse xhigh");
     require(parse_reasoning_effort("high") == ReasoningEffort::High, "parse high");
@@ -183,6 +271,7 @@ void test_qwen4_frontend_if_present() {
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_exec_tool_alias();
+    test_nameless_shell_tool_call();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_qwen4_frontend_if_present();
